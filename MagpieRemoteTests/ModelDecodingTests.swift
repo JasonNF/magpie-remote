@@ -70,6 +70,15 @@ final class ModelDecodingTests: XCTestCase {
               "routing": "smart",
               "ready": true,
               "members": ["provider1/modelA", "provider2/modelB"]
+            },
+            {
+              "id": "g2",
+              "ref": "group/g2",
+              "name": "Custom",
+              "members": ["provider1/modelA", "provider2/modelB"],
+              "unlists": true,
+              "off": ["provider1/modelA"],
+              "disabled": true
             }
           ],
           "found": true
@@ -77,10 +86,34 @@ final class ModelDecodingTests: XCTestCase {
         """.data(using: .utf8)!
 
         let res = try JSONDecoder().decode(GroupsResponseDTO.self, from: json)
-        XCTAssertEqual(res.groups.count, 1)
+        XCTAssertEqual(res.groups.count, 2)
         XCTAssertEqual(res.groups[0].name, "DeepSeek V4")
         XCTAssertTrue(res.groups[0].isAuto)
         XCTAssertEqual(res.groups[0].members?.count, 2)
+        XCTAssertEqual(res.groups[1].unlists, true)
+        XCTAssertEqual(res.groups[1].off, ["provider1/modelA"])
+        XCTAssertEqual(res.groups[1].disabled, true)
+    }
+
+    func testGroupSaveRequestEncodesUpstreamKeys() throws {
+        let request = GroupSaveRequest(
+            id: "g2",
+            name: "Custom",
+            members: ["provider1/modelA"],
+            routing: "smart",
+            affinity: "",
+            unlists: true,
+            sink: false,
+            keys: nil,
+            accounts: nil,
+            classifier: nil,
+            rules: nil,
+            from: nil
+        )
+        let data = try JSONEncoder().encode(request)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["unlists"] as? Bool, true)
+        XCTAssertNil(object["unlisted"])
     }
 
     func testDecodeUsageAndQuotas() throws {
@@ -360,5 +393,597 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(completed.focusedAttempt?.model, "backup")
         XCTAssertTrue(completed.isSuccess)
         XCTAssertEqual(completed.millis, 420)
+    }
+
+    // MARK: - 上游同步契约测试
+
+    func testDecodeUnservedGroupsAndEffortOrdering() throws {
+        let json = """
+        {
+          "key": "model",
+          "label": "Model",
+          "value": "claude/claude-sonnet-4-6",
+          "unserved": [
+            {
+              "value": "group/fast-code",
+              "label": "Fast Code",
+              "icons": ["claude"],
+              "ref": "group/fast-code",
+              "why": "Hidden from this agent's model list",
+              "pick": true
+            },
+            {
+              "value": "group/offline",
+              "label": "Offline Group",
+              "ref": "group/offline",
+              "why": "No ready provider"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let field = try JSONDecoder().decode(FieldDTO.self, from: json)
+        XCTAssertEqual(field.unserved?.count, 2)
+        XCTAssertTrue(field.unserved?[0].isPickable == true)
+        XCTAssertFalse(field.unserved?[1].isPickable == true)
+
+        // 对齐 upstream commit 7b5ca963：推理档从低到高排列，已持有的非候选值插入其对应位置
+        let options = [
+            ModelOption(value: "", label: "Default"),
+            ModelOption(value: "high", label: "High"),
+            ModelOption(value: "low", label: "Low")
+        ]
+        let ordered = ModelPickerView.orderedEffortOptions(options, currentValue: "max")
+        XCTAssertEqual(ordered.map(\.value), ["", "low", "high", "max"])
+
+        let orderedMiddle = ModelPickerView.orderedEffortOptions(options, currentValue: "medium")
+        XCTAssertEqual(orderedMiddle.map(\.value), ["", "low", "medium", "high"])
+    }
+
+    func testDecodeRoutingStrategiesAndTraceExtensions() throws {
+        XCTAssertTrue(GroupRouting.editable.contains(where: { $0.id == "fit" }))
+        XCTAssertTrue(GroupRouting.editable.contains(where: { $0.id == "expiring" }))
+        XCTAssertTrue(GroupRouting.editable.contains(where: { $0.id == "drain" }))
+        XCTAssertFalse(GroupRouting.keyOverrides.contains(where: { $0.id == "manual" }))
+
+        let routeJSON = """
+        {
+          "id": 42,
+          "model": "group/main",
+          "provider": "openai",
+          "done": true,
+          "status": 200,
+          "tries": [
+            {"id": "seat-1", "model": "gpt-5", "wire": "gpt-5-2026-11", "ms": 420, "ttft": 110}
+          ],
+          "order": [
+            {
+              "id": "seat-1",
+              "provider": "openai",
+              "model": "gpt-5",
+              "fast": true,
+              "ultra": true,
+              "context": 200000,
+              "lateTtft": 320.5,
+              "lateTps": 85.4
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let route = try JSONDecoder().decode(GatewayRouteDTO.self, from: routeJSON)
+        XCTAssertEqual(route.effectiveWireModel, "gpt-5-2026-11")
+        XCTAssertEqual(route.tries?.first?.id, "seat-1")
+        XCTAssertEqual(route.tries?.first?.millis, 420)
+        XCTAssertEqual(route.tries?.first?.ttft, 110)
+        let seat = try XCTUnwrap(route.order?.first)
+        XCTAssertEqual(seat.ultra, true)
+        XCTAssertEqual(seat.context, 200000)
+        XCTAssertEqual(seat.lateTps, 85.4)
+    }
+
+    func testDecodeGatewayAccountWindowLimitAndKeyOverrides() throws {
+        let keysJSON = """
+        {
+          "keys": [
+            {
+              "id": "k_mem",
+              "name": "Remote Agent",
+              "memory": true,
+              "routing": "fit",
+              "limit": {
+                "period": "account",
+                "account": "claude:alice",
+                "accountWindow": "5h",
+                "tokens": 500000
+              }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let keys = try JSONDecoder().decode(GatewayKeysResponseDTO.self, from: keysJSON)
+        let key = try XCTUnwrap(keys.keys.first)
+        XCTAssertEqual(key.memory, true)
+        XCTAssertEqual(key.routing, "fit")
+        XCTAssertEqual(key.limit?.period, "account")
+        XCTAssertEqual(key.limit?.account, "claude:alice")
+        XCTAssertEqual(key.limit?.accountWindow, "5h")
+
+        let winJSON = """
+        {
+          "windows": [
+            {"account": "claude:alice", "window": "5h", "provider": "claude", "user": "alice@example.com"}
+          ]
+        }
+        """.data(using: .utf8)!
+        let wins = try JSONDecoder().decode(GatewayAccountWindowsResponseDTO.self, from: winJSON)
+        XCTAssertEqual(wins.windows.count, 1)
+        XCTAssertEqual(wins.windows[0].id, "claude:alice|5h")
+    }
+
+    func testDecodeProviderEgressRelayCheckAndWithdrawn() throws {
+        let provJSON = """
+        {
+          "providers": [
+            {
+              "id": "claude",
+              "name": "Claude",
+              "egress": {"state": "unsupported", "loc": "HK", "via": "direct"},
+              "proxyGone": "old-vps",
+              "topUpRate": 7.2,
+              "embedIds": ["text-embedding-3-small"],
+              "rerankIds": ["rerank-v3"],
+              "models": [
+                {"id": "claude-sonnet-4-6", "disabled": "*sonnet*"}
+              ],
+              "keyList": [
+                {"id": "k1", "masked": "sk-...", "rest": {"why": "rate limit", "notice": true}}
+              ]
+            }
+          ],
+          "withdrawn": [
+            {"id": "old-agy", "name": "Old Antigravity", "instead": "agy-cli"}
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let res = try JSONDecoder().decode(ProvidersResponseDTO.self, from: provJSON)
+        let p = try XCTUnwrap(res.providers.first)
+        XCTAssertTrue(p.egress?.isUnsupported == true)
+        XCTAssertEqual(p.egress?.loc, "HK")
+        XCTAssertEqual(p.proxyGone, "old-vps")
+        XCTAssertEqual(p.topUpRate, 7.2)
+        XCTAssertEqual(p.embedIds?.count, 1)
+        XCTAssertEqual(p.rerankIds?.count, 1)
+        XCTAssertEqual(p.models?.first?.disabled, "*sonnet*")
+        XCTAssertEqual(p.keyList?.first?.rest?.notice, true)
+        XCTAssertEqual(res.withdrawn?.first?.instead, "agy-cli")
+
+        let relayJSON = """
+        {
+          "provider": "relay1",
+          "model": "claude-sonnet-4-6",
+          "parts": [
+            {"kind": "chat", "ok": true, "match": true, "ms": 820, "ttft_ms": 210, "tps": 64.5, "served": "claude-sonnet-4-6"}
+          ]
+        }
+        """.data(using: .utf8)!
+        let relay = try JSONDecoder().decode(RelayCheckResultDTO.self, from: relayJSON)
+        XCTAssertEqual(relay.passedCount, 1)
+        XCTAssertEqual(relay.parts.first?.ttftMs, 210)
+    }
+
+    func testDecodeUsageSpeedsSessionsSaidMaskingSearchAndSettingsSSHProxy() throws {
+        let ledgerJSON = """
+        {
+          "total": 1,
+          "rows": [
+            {"id": 1, "model": "sonnet", "wire": "claude-sonnet-4-6-2026", "ttft_ms": 180, "ms": 950, "in": 100, "out": 50}
+          ],
+          "provider_speeds": [
+            {"model": "sonnet", "name": "Sonnet", "provider": "anthropic", "provider_name": "Anthropic", "tries": 10, "failed": 1, "tps": 72.3, "ttft_ms": 220}
+          ]
+        }
+        """.data(using: .utf8)!
+        let ledger = try JSONDecoder().decode(UsageLedgerDTO.self, from: ledgerJSON)
+        XCTAssertEqual(ledger.rows?.first?.wire, "claude-sonnet-4-6-2026")
+        XCTAssertEqual(ledger.rows?.first?.ttft, 180)
+        XCTAssertEqual(ledger.providerSpeeds?.first?.tries, 10)
+        XCTAssertEqual(ledger.providerSpeeds?.first?.failed, 1)
+
+        let saidJSON = """
+        {
+          "hits": [
+            {
+              "agent": "codex",
+              "id": "s-1",
+              "title": "Refactor auth",
+              "hit": {"role": "user", "before": "please check ", "match": "mTLS", "after": " cert"}
+            }
+          ],
+          "indexed": 10,
+          "total": 10
+        }
+        """.data(using: .utf8)!
+        let said = try JSONDecoder().decode(SessionSaidResponseDTO.self, from: saidJSON)
+        XCTAssertEqual(said.hits.count, 1)
+        XCTAssertEqual(said.hits[0].hit.match, "mTLS")
+
+        let maskJSON = """
+        {
+          "records": [
+            {"key": "101", "n": 2, "hits": ["[SECRET_1]"]}
+          ],
+          "more": false,
+          "unknown": true
+        }
+        """.data(using: .utf8)!
+        let mask = try JSONDecoder().decode(MaskingRecordsResponseDTO.self, from: maskJSON)
+        XCTAssertEqual(mask.unknown, true)
+        XCTAssertEqual(mask.records.first?.hits, ["[SECRET_1]"])
+
+        let settingsJSON = """
+        {
+          "name": "Home Studio",
+          "nameEnv": "STUDIO_ENV",
+          "claudeRegionHold": true,
+          "claudeNoExtraUsage": true,
+          "imageResolution": "2K",
+          "codexSuggestions": "openai/gpt-5-mini",
+          "routerNoCode": true,
+          "redactWordsAnyCase": true,
+          "proxies": [
+            {
+              "id": "p1",
+              "name": "Tokyo SSH",
+              "url": "ssh://203.0.113.5:22",
+              "user": "root",
+              "hasKey": true,
+              "hostKey": "ssh-ed25519 AAA",
+              "uses": [
+                {"where": "global"},
+                {"provider": "claude", "account": "alice@example.com"}
+              ],
+              "check": {"ok": true, "ms": 48, "ip": "203.0.113.5", "loc": "JP"}
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let settings = try JSONDecoder().decode(SettingsDTO.self, from: settingsJSON)
+        XCTAssertEqual(settings.name, "Home Studio")
+        XCTAssertEqual(settings.claudeRegionHold, true)
+        XCTAssertEqual(settings.imageResolution, "2K")
+        XCTAssertEqual(settings.routerNoCode, true)
+        let proxy = try XCTUnwrap(settings.proxies?.first)
+        XCTAssertEqual(proxy.isSSH, true)
+        XCTAssertEqual(proxy.hasKey, true)
+        XCTAssertEqual(proxy.test?.ok, true)
+        XCTAssertEqual(proxy.test?.loc, "JP")
+        XCTAssertEqual(proxy.uses?.count, 2)
+        XCTAssertEqual(proxy.uses?[1].displayLabel, "claude (alice@example.com)")
+
+        // 验证 Settings 安全合并：保留兄弟字段、剥离只读 proxies、正确覆盖目标键
+        let merged = try MagpieAPIClient.mergedSettingsBody(
+            baseJSON: settingsJSON,
+            key: "claudeRegionHold",
+            value: false
+        )
+        let mergedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: merged) as? [String: Any])
+        XCTAssertEqual(mergedObj["claudeRegionHold"] as? Bool, false)
+        XCTAssertEqual(mergedObj["name"] as? String, "Home Studio")
+        XCTAssertEqual(mergedObj["imageResolution"] as? String, "2K")
+        XCTAssertNil(mergedObj["proxies"])
+
+        // 验证 UsageGroupDTO 中位速度计算（对齐 upstream speedHist.median）
+        let groupHistJSON = """
+        {"id": "m1", "model": "sonnet", "decode_n": 3, "rates": {"s": {"632": 3}}}
+        """.data(using: .utf8)!
+        let groupHist = try JSONDecoder().decode(UsageGroupDTO.self, from: groupHistJSON)
+        let medianTPS = try XCTUnwrap(groupHist.effectiveTPS)
+        XCTAssertGreaterThan(medianTPS, 95.0)
+        XCTAssertLessThan(medianTPS, 105.0)
+
+        let groupSingleJSON = """
+        {"id": "m2", "model": "opus", "decode_n": 1, "decode_out": 500, "decode_ms": 5000}
+        """.data(using: .utf8)!
+        let groupSingle = try JSONDecoder().decode(UsageGroupDTO.self, from: groupSingleJSON)
+        XCTAssertEqual(try XCTUnwrap(groupSingle.effectiveTPS), 100.0, accuracy: 0.01)
+
+        let updateJSON = """
+        {"state": "found", "current": "0.2.0", "latest": "0.2.1", "channel": "stable", "run": 1700000000}
+        """.data(using: .utf8)!
+        let upd = try JSONDecoder().decode(UpdateStatusDTO.self, from: updateJSON)
+        XCTAssertEqual(upd.current, "0.2.0")
+        XCTAssertEqual(upd.latest, "0.2.1")
+        XCTAssertTrue(upd.hasUpdate)
+    }
+
+    // MARK: - 上游 bf211773 新增字段覆盖测试
+
+    func testUpstreamAgentModelsAndCountsDecoding() throws {
+        // 1. AgentDTO.models (shown / listed / names / menu)
+        let agentJSON = """
+        {
+          "id": "claude",
+          "name": "Claude Code",
+          "icon": "claude",
+          "fields": [],
+          "models": {
+            "shown": 24,
+            "listed": 30,
+            "names": ["claude-opus-4-5", "claude-sonnet-4-5"],
+            "menu": 20
+          }
+        }
+        """.data(using: .utf8)!
+        let agent = try JSONDecoder().decode(AgentDTO.self, from: agentJSON)
+        XCTAssertEqual(agent.models?.shown, 24)
+        XCTAssertEqual(agent.models?.listed, 30)
+        XCTAssertEqual(agent.models?.menu, 20)
+        XCTAssertEqual(agent.models?.names?.count, 2)
+
+        // 2. AgentModelsResponseDTO: Bool `ordered`, `joins`, `left`, `own`, AgentModelDTO `isKept`/`off`
+        let resJSON = """
+        {
+          "ordered": true,
+          "joins": false,
+          "own": ["openai/gpt-5"],
+          "left": [
+            {"id": "openrouter", "name": "OpenRouter", "via": ["smart"], "models": ["claude-opus-4-5"]}
+          ],
+          "models": [
+            {"id": "claude-opus-4-5", "maker": "Anthropic", "released": "2026-02", "kept": true, "off": true}
+          ]
+        }
+        """.data(using: .utf8)!
+        let res = try JSONDecoder().decode(AgentModelsResponseDTO.self, from: resJSON)
+        XCTAssertTrue(res.isOrdered)
+        XCTAssertFalse(res.joins)
+        XCTAssertEqual(res.own, ["openai/gpt-5"])
+        XCTAssertEqual(res.left.first?.id, "openrouter")
+        XCTAssertEqual(res.left.first?.name, "OpenRouter")
+        XCTAssertEqual(res.models.first?.maker, "Anthropic")
+        XCTAssertEqual(res.models.first?.released, "2026-02")
+        XCTAssertEqual(res.models.first?.isKept, true)
+        XCTAssertTrue(res.models.first?.isOff == true)
+
+        // 3. Legacy compatibility: [String] `ordered` and [String] `kept`
+        let legacyJSON = """
+        {
+          "ordered": ["m1", "m2"],
+          "models": [
+            {"id": "m1", "kept": ["claude"]}
+          ]
+        }
+        """.data(using: .utf8)!
+        let legacy = try JSONDecoder().decode(AgentModelsResponseDTO.self, from: legacyJSON)
+        XCTAssertTrue(legacy.isOrdered)
+        XCTAssertEqual(legacy.ordered, ["m1", "m2"])
+        XCTAssertEqual(legacy.models.first?.kept, ["claude"])
+        XCTAssertEqual(legacy.models.first?.isKept, true)
+    }
+
+    func testUpstreamSettingsAndMergedSettingsBody() throws {
+        let json = """
+        {
+          "contrast": "high",
+          "inUncached": true,
+          "timeZone": "Asia/Shanghai",
+          "hideRequestText": true,
+          "claudeWaysOut": ["US", "JP"],
+          "codexResetDaysLeast": 2,
+          "codexResetDaysMost": 6,
+          "codexResetWait": 12,
+          "agentCompactPcts": {"claude": 75, "codex": 80},
+          "picksJoin": ["openai"],
+          "barkKeySet": true,
+          "telegramChat": "123456",
+          "telegramSet": true,
+          "discordSet": false,
+          "gpuRendering": true,
+          "inContainer": true
+        }
+        """.data(using: .utf8)!
+        let s = try JSONDecoder().decode(SettingsDTO.self, from: json)
+        XCTAssertEqual(s.contrast, "high")
+        XCTAssertEqual(s.inUncached, true)
+        XCTAssertEqual(s.timeZone, "Asia/Shanghai")
+        XCTAssertEqual(s.hideRequestText, true)
+        XCTAssertEqual(s.claudeWaysOut, ["US", "JP"])
+        XCTAssertEqual(s.codexResetDaysLeast, 2)
+        XCTAssertEqual(s.codexResetDaysMost, 6)
+        XCTAssertEqual(s.codexResetWait, 12)
+        XCTAssertEqual(s.agentCompactPcts?["claude"], 75)
+        XCTAssertEqual(s.picksJoin, ["openai"])
+        XCTAssertEqual(s.telegramChat, "123456")
+        XCTAssertEqual(s.telegramSet, true)
+        XCTAssertEqual(s.discordSet, false)
+        XCTAssertEqual(s.barkKeySet, true)
+        XCTAssertEqual(s.gpuRendering, true)
+        XCTAssertEqual(s.inContainer, true)
+
+        // mergedSettingsBody strips read-only `proxies` and `gpu`
+        let rawBase = """
+        {"contrast": "normal", "proxies": ["p1"], "gpu": true, "hideRequestText": false}
+        """.data(using: .utf8)!
+        let merged = try MagpieAPIClient.mergedSettingsBody(
+            baseJSON: rawBase,
+            key: "hideRequestText",
+            value: true
+        )
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: merged) as? [String: Any])
+        XCTAssertNil(obj["proxies"])
+        XCTAssertNil(obj["gpu"])
+        XCTAssertEqual(obj["contrast"] as? String, "normal")
+        XCTAssertEqual(obj["hideRequestText"] as? Bool, true)
+    }
+
+    func testUpstreamUsageSessionsGatewayMemoryAndLibraryDTOs() throws {
+        // Usage: tools ranking + periodLabel
+        let ledgerJSON = """
+        {
+          "tools": [
+            {"server": "magpie", "tool": "magpie_search", "calls": 18, "per_day": 2.5}
+          ]
+        }
+        """.data(using: .utf8)!
+        let ledger = try JSONDecoder().decode(UsageLedgerDTO.self, from: ledgerJSON)
+        XCTAssertEqual(ledger.tools?.first?.server, "magpie")
+        XCTAssertEqual(ledger.tools?.first?.tool, "magpie_search")
+        XCTAssertEqual(ledger.tools?.first?.calls, 18)
+        XCTAssertEqual(try XCTUnwrap(ledger.tools?.first?.perDay), 2.5, accuracy: 0.01)
+
+        let windowJSON = """
+        {"name": "5h", "used": 42, "period": 18000, "startsAt": "2026-11-28T00:00:00Z"}
+        """.data(using: .utf8)!
+        let win = try JSONDecoder().decode(QuotaItemDTO.QuotaWindowDTO.self, from: windowJSON)
+        XCTAssertEqual(win.period, 18000)
+        XCTAssertEqual(win.periodLabel, "5h")
+        XCTAssertEqual(win.startsAt, "2026-11-28T00:00:00Z")
+
+        // Gateway: /api/agents-off
+        let agentsOffJSON = """
+        {"off": ["model-a"], "keep": {"model-b": "claude"}}
+        """.data(using: .utf8)!
+        let offDTO = try JSONDecoder().decode(AgentsOffDTO.self, from: agentsOffJSON)
+        XCTAssertEqual(offDTO.off, ["model-a"])
+        XCTAssertEqual(offDTO.keep?["model-b"], "claude")
+
+        // Session transcript pagination
+        let transcriptJSON = """
+        {"from": 10, "captured": 30, "turns": 40, "turnsBefore": 10, "parts": []}
+        """.data(using: .utf8)!
+        let transcript = try JSONDecoder().decode(TranscriptDTO.self, from: transcriptJSON)
+        XCTAssertEqual(transcript.from, 10)
+        XCTAssertEqual(transcript.captured, 30)
+        XCTAssertEqual(transcript.turns, 40)
+        XCTAssertEqual(transcript.turnsBefore, 10)
+
+        // Memory stats & digestOmitWhy
+        let memJSON = """
+        {"digestOmitWhy": true}
+        """.data(using: .utf8)!
+        let mem = try JSONDecoder().decode(MemoryResponseDTO.self, from: memJSON)
+        XCTAssertEqual(mem.digestOmitWhy, true)
+
+        let statsJSON = """
+        {
+          "since": "2026-11-22",
+          "active": 12,
+          "candidates": 4,
+          "used": 9,
+          "days": [
+            {"day": "2026-11-28", "created": {"fact": 2, "rule": 1}, "cleaned": {"fact": 1}, "recalled": 5}
+          ]
+        }
+        """.data(using: .utf8)!
+        let stats = try JSONDecoder().decode(MemoryStatsDTO.self, from: statsJSON)
+        XCTAssertEqual(stats.days.count, 1)
+        XCTAssertEqual(stats.totalCreated, 3)
+        XCTAssertEqual(stats.totalCleaned, 1)
+        XCTAssertEqual(stats.totalRecalled, 5)
+
+        // Library MCP hub & Artifacts remote URL resolution
+        let srvJSON = """
+        {"name": "fs", "transport": "stdio", "hub": "direct"}
+        """.data(using: .utf8)!
+        let srv = try JSONDecoder().decode(LibraryServerDTO.self, from: srvJSON)
+        XCTAssertTrue(srv.isDirect)
+
+        let artJSON = """
+        {
+          "agents": ["claude"],
+          "artifacts": [
+            {
+              "id": "demo-chart",
+              "title": "Demo",
+              "url": "http://127.0.0.1:4321/a/demo-chart/",
+              "versions": [{"n": 2, "files": 4, "size": 2048, "url": "http://127.0.0.1:4321/a/demo-chart/v/2/"}]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let arts = try JSONDecoder().decode(ArtifactsResponseDTO.self, from: artJSON)
+        XCTAssertEqual(arts.agents, ["claude"])
+        let item = try XCTUnwrap(arts.artifacts.first)
+        XCTAssertEqual(item.versions.first?.files, 4)
+        let resolved = ArtifactDTO.remoteURL(from: item.url, serverBaseURL: URL(string: "https://magpie.example.com:8443")!)
+        XCTAssertEqual(resolved?.absoluteString, "https://magpie.example.com:8443/a/demo-chart/")
+    }
+
+    func testUpstreamProvidersAndGroupsDTOs() throws {
+        // State / Plugins jsRoutings
+        let stateJSON = """
+        {"jsRoutings": [{"id": "custom/smart", "name": "Smart Route", "plugin": "demo"}]}
+        """.data(using: .utf8)!
+        let state = try JSONDecoder().decode(StateDTO.self, from: stateJSON)
+        XCTAssertEqual(state.jsRoutings?.first?.displayName, "Smart Route")
+
+        // ProviderListResponseDTO embed/rerank/retrievalCount + ProviderDTO extras
+        let listJSON = """
+        {"models": [{"id": "chat-1"}], "embedIds": ["embed-1"], "rerankIds": ["rerank-1"]}
+        """.data(using: .utf8)!
+        let list = try JSONDecoder().decode(ProviderListResponseDTO.self, from: listJSON)
+        XCTAssertEqual(list.embedIds, ["embed-1"])
+        XCTAssertEqual(list.rerankIds, ["rerank-1"])
+        XCTAssertEqual(list.retrievalCount, 2)
+
+        let provJSON = """
+        {
+          "id": "openrouter",
+          "name": "OpenRouter",
+          "addresses": ["https://b.example.com"],
+          "mediaURL": "https://media.example.com",
+          "mediaAPI": "ark",
+          "firstToken": 15,
+          "freeOnly": true,
+          "rateReadHours": 12,
+          "autoSwitch": true,
+          "accessKey": {"id": "AKID***", "tokenSet": true},
+          "egress": {"state": "ok", "ip": "1.2.3.4", "mine": true}
+        }
+        """.data(using: .utf8)!
+        let prov = try JSONDecoder().decode(ProviderDTO.self, from: provJSON)
+        XCTAssertEqual(prov.addresses, ["https://b.example.com"])
+        XCTAssertEqual(prov.mediaURL, "https://media.example.com")
+        XCTAssertEqual(prov.mediaAPI, "ark")
+        XCTAssertEqual(prov.firstToken, 15)
+        XCTAssertEqual(prov.freeOnly, true)
+        XCTAssertEqual(prov.rateReadHours, 12)
+        XCTAssertEqual(prov.autoSwitch, true)
+        XCTAssertEqual(prov.accessKey?.tokenSet, true)
+        XCTAssertEqual(prov.egress?.ip, "1.2.3.4")
+        XCTAssertEqual(prov.egress?.mine, true)
+
+        // Groups: ofOne, classifierMore, classifyPrompt, jsRoutings, links, from
+        let groupsJSON = """
+        {
+          "ofOne": true,
+          "jsRoutings": [{"id": "js/rank", "name": "Ranker"}],
+          "links": {"smart": {"id": "sh1", "url": "https://usemagpie.ai/s/abc", "public": true}},
+          "from": {"smart": {"id": "orig", "title": "Orig Pack", "version": 3}},
+          "groups": [
+            {
+              "id": "smart",
+              "ref": "group/smart",
+              "name": "Smart",
+              "classifierMore": ["haiku"],
+              "classifyPrompt": "route fast",
+              "members": ["p/m"],
+              "memberInfo": [{"id": "p/m", "provider": "openrouter", "released": "2026-03"}]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let groups = try JSONDecoder().decode(GroupsResponseDTO.self, from: groupsJSON)
+        XCTAssertEqual(groups.ofOne, true)
+        XCTAssertEqual(groups.jsRoutings?.first?.id, "js/rank")
+        XCTAssertEqual(groups.links?["smart"]?.url, "https://usemagpie.ai/s/abc")
+        XCTAssertEqual(groups.from?["smart"]?.version, 3)
+        XCTAssertEqual(groups.groups.first?.classifierMore, ["haiku"])
+        XCTAssertEqual(groups.groups.first?.classifyPrompt, "route fast")
+        XCTAssertEqual(groups.groups.first?.memberInfo?.first?.released, "2026-03")
+        XCTAssertTrue(groups.groups.first?.memberInfo?.first?.canTestIndividually == true)
     }
 }

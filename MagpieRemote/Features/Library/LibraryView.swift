@@ -33,6 +33,7 @@ struct LibraryView: View {
         case servers
         case instructions
         case memory
+        case artifacts
         case pi
         case rtk
         case bili
@@ -45,6 +46,7 @@ struct LibraryView: View {
             case .servers: return String(localized: "MCP 服务")
             case .instructions: return String(localized: "指令")
             case .memory: return String(localized: "记忆")
+            case .artifacts: return String(localized: "作品")
             case .pi: return "Pi"
             case .rtk: return "RTK"
             case .bili: return "billion"
@@ -57,6 +59,7 @@ struct LibraryView: View {
             case .servers: return "server.rack"
             case .instructions: return "text.alignleft"
             case .memory: return "brain"
+            case .artifacts: return "doc.richtext"
             case .pi: return "terminal"
             case .rtk: return "arrow.triangle.branch"
             case .bili: return "rectangle.stack.fill"
@@ -115,6 +118,8 @@ struct LibraryView: View {
                         instructionsSection
                     case .memory:
                         MemorySection()
+                    case .artifacts:
+                        ArtifactsSection()
                     case .pi:
                         LibraryPiSection()
                             .environment(piRTK)
@@ -128,7 +133,7 @@ struct LibraryView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
-                .padding(.bottom, 96)
+                .padding(.bottom, 24)
             }
             .magpiePageBackground()
             .navigationTitle(String(localized: "Library"))
@@ -240,11 +245,16 @@ struct LibraryView: View {
                 LibraryServerDetailSheet(
                     server: server,
                     agents: agents,
+                    mcpHubEnabled: library?.mcpHub == true,
                     displayName: { viewModel.agentName($0) },
                     displayIcon: { viewModel.agentIcon($0) },
                     onSaveAgents: { names in
                         guard let client = app.client else { return }
                         await viewModel.setServerAgents(client: client, name: server.name, agents: names)
+                    },
+                    onToggleRouter: { on in
+                        guard let client = app.client else { return }
+                        await viewModel.setServerRouter(client: client, name: server.name, on: on)
                     },
                     onRemove: {
                         guard let client = app.client else { return false }
@@ -363,6 +373,7 @@ struct LibraryView: View {
         case .servers: return servers.count
         case .instructions: return instructionAgentList.count
         case .memory: return nil
+        case .artifacts: return nil
         case .pi: return piRTK.piView?.pis.count
         case .rtk: return piRTK.rtk?.agents?.count
         case .bili: return piRTK.bili?.agents?.count
@@ -372,6 +383,38 @@ struct LibraryView: View {
     // MARK: - 技能
     private var skillsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
+            // Skill Router 顶栏（对齐 upstream dea4c2a5）
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(MagpieTheme.purple.opacity(0.14))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MagpieTheme.purple)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(localized: "Skill Router"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(MagpieTheme.textPrimary)
+                    Text(String(localized: "按需向 Agent 路由技能，节省上下文"))
+                        .font(.caption2)
+                        .foregroundStyle(MagpieTheme.textMuted)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { library?.skillRouter ?? false },
+                    set: { on in
+                        guard let client = app.client else { return }
+                        Task { await viewModel.setSkillRouter(client: client, on: on) }
+                    }
+                ))
+                .labelsHidden()
+                .tint(MagpieTheme.green)
+                .disabled(viewModel.isWorking)
+            }
+            .magpieCard(padding: 12)
+
             MagpieSectionLabel(
                 title: String(localized: "技能"),
                 detail: String(localized: "点击查看并分配 Agent")
@@ -499,6 +542,94 @@ struct LibraryView: View {
     // MARK: - MCP
     private var serversSection: some View {
         VStack(alignment: .leading, spacing: 10) {
+            // MCP Router 顶栏（对齐 upstream 32dc676e + servers/hub-tools + servers/hub-code）
+            VStack(spacing: 10) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(MagpieTheme.cyan.opacity(0.14))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(MagpieTheme.cyan)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(localized: "MCP Router"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(MagpieTheme.textPrimary)
+                        Text(String(localized: "统一入口路由所有 MCP 服务，支持按需加载与 run_code"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.textMuted)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { library?.mcpHub ?? false },
+                        set: { on in
+                            guard let client = app.client else { return }
+                            Task { await viewModel.setMCPHub(client: client, on: on) }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(MagpieTheme.green)
+                    .disabled(viewModel.isWorking)
+                }
+
+                if library?.mcpHub == true {
+                    Divider().background(MagpieTheme.borderSubtle)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: "按需暴露工具"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(MagpieTheme.textPrimary)
+                            Text(String(localized: "开启时只在需要时列出工具，减少上下文占用"))
+                                .font(.caption2)
+                                .foregroundStyle(MagpieTheme.textMuted)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: Binding(
+                            get: { !(app.state?.settings?.routerAllTools ?? false) },
+                            set: { onDemand in
+                                guard let client = app.client else { return }
+                                Task {
+                                    await viewModel.setHubAllTools(client: client, allTools: !onDemand)
+                                    await app.refresh()
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(MagpieTheme.green)
+                        .disabled(viewModel.isWorking)
+                    }
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: "代码模式 (run_code)"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(MagpieTheme.textPrimary)
+                            Text(String(localized: "允许 Agent 用脚本组合调用 MCP 与技能"))
+                                .font(.caption2)
+                                .foregroundStyle(MagpieTheme.textMuted)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: Binding(
+                            get: { !(app.state?.settings?.routerNoCode ?? false) },
+                            set: { on in
+                                guard let client = app.client else { return }
+                                Task {
+                                    await viewModel.setHubCode(client: client, on: on)
+                                    await app.refresh()
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(MagpieTheme.green)
+                        .disabled(viewModel.isWorking)
+                    }
+                }
+            }
+            .magpieCard(padding: 12)
+
             HStack {
                 MagpieSectionLabel(
                     title: String(localized: "MCP 服务"),
@@ -567,6 +698,9 @@ struct LibraryView: View {
                             .background(MagpieTheme.pill)
                             .foregroundStyle(MagpieTheme.textMuted)
                             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        if library?.mcpHub == true && server.isDirect {
+                            MagpieStatusChip(text: String(localized: "直连"), color: MagpieTheme.amber)
+                        }
                     }
 
                     Text(server.commandLine)
@@ -957,31 +1091,39 @@ private struct LibrarySkillDetailSheet: View {
 private struct LibraryServerDetailSheet: View {
     let server: LibraryServerDTO
     let agents: [LibraryAgentDTO]
+    let mcpHubEnabled: Bool
     let displayName: (String) -> String
     let displayIcon: (String) -> String?
     let onSaveAgents: ([String]) async -> Void
+    let onToggleRouter: (Bool) async -> Void
     let onRemove: () async -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String>
+    @State private var viaRouter: Bool
     @State private var showingRemoveConfirm = false
     @State private var working = false
 
     init(
         server: LibraryServerDTO,
         agents: [LibraryAgentDTO],
+        mcpHubEnabled: Bool,
         displayName: @escaping (String) -> String,
         displayIcon: @escaping (String) -> String?,
         onSaveAgents: @escaping ([String]) async -> Void,
+        onToggleRouter: @escaping (Bool) async -> Void,
         onRemove: @escaping () async -> Bool
     ) {
         self.server = server
         self.agents = agents
+        self.mcpHubEnabled = mcpHubEnabled
         self.displayName = displayName
         self.displayIcon = displayIcon
         self.onSaveAgents = onSaveAgents
+        self.onToggleRouter = onToggleRouter
         self.onRemove = onRemove
         _selected = State(initialValue: Set(server.agents ?? []))
+        _viaRouter = State(initialValue: !server.isDirect)
     }
 
     var body: some View {
@@ -1029,6 +1171,30 @@ private struct LibraryServerDetailSheet: View {
                             Text(note)
                                 .font(.caption)
                                 .foregroundStyle(MagpieTheme.textMuted)
+                        }
+
+                        if mcpHubEnabled {
+                            Divider().background(MagpieTheme.borderSubtle)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(String(localized: "通过 MCP Router 共享"))
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(MagpieTheme.textPrimary)
+                                    Text(String(localized: "关闭后每个 Agent 保留各自的直连条目，适合依赖当前工作目录的服务"))
+                                        .font(.caption2)
+                                        .foregroundStyle(MagpieTheme.textMuted)
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { viaRouter },
+                                    set: { on in
+                                        viaRouter = on
+                                        Task { await onToggleRouter(on) }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .tint(MagpieTheme.green)
+                            }
                         }
                     }
                     .magpieCard()

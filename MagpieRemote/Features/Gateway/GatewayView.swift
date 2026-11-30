@@ -70,6 +70,14 @@ struct GatewayView: View {
                                     rotate(key: key)
                                 }, onLimit: {
                                     limitTarget = GatewayLimitTarget(keyID: key.id, initialSlot: key.bindingLimitIndex)
+                                }, onRouting: { routing in
+                                    if let client = app.client {
+                                        Task { _ = await viewModel.setRouting(client: client, keyID: key.id, routing: routing) }
+                                    }
+                                }, onMemory: { allow in
+                                    if let client = app.client {
+                                        Task { _ = await viewModel.setMemory(client: client, keyID: key.id, memory: allow) }
+                                    }
                                 }, onDelete: {
                                     if let client = app.client {
                                         Task { _ = await viewModel.delete(client: client, id: key.id) }
@@ -154,7 +162,7 @@ struct GatewayView: View {
                 }
             }
             .sheet(isPresented: $showingAllModels) {
-                GatewayModelsSheet(models: viewModel.models)
+                GatewayModelsSheet(models: viewModel.models, viewModel: viewModel)
             }
         }
     }
@@ -437,7 +445,7 @@ struct GatewayView: View {
                     detail: viewModel.models.isEmpty ? nil : "\(viewModel.models.count)"
                 )
                 Spacer()
-                if viewModel.models.count > 8 {
+                if viewModel.models.count > 0 {
                     Button(String(localized: "全部")) {
                         showingAllModels = true
                     }
@@ -474,7 +482,9 @@ struct GatewayView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            if model.group == true {
+                            if model.decides == true {
+                                MagpieStatusChip(text: String(localized: "决策组"), color: MagpieTheme.cyan)
+                            } else if model.group == true {
                                 MagpieStatusChip(text: String(localized: "路由组"), color: MagpieTheme.purple)
                             }
                             if let provider = model.providerName ?? model.provider {
@@ -821,6 +831,7 @@ private struct GatewayLimitEditorSheet: View {
     @State private var period = "day"
     @State private var days = ""
     @State private var hours = ""
+    @State private var selectedAccountWindow = ""
     @State private var tokens = ""
     @State private var cost = ""
     @State private var cacheReads = false
@@ -845,6 +856,12 @@ private struct GatewayLimitEditorSheet: View {
         return usages[selectedSlot]
     }
 
+    private var parsedAccountWindow: (account: String, window: String)? {
+        let parts = selectedAccountWindow.split(separator: "|", maxSplits: 1).map(String.init)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        return (parts[0], parts[1])
+    }
+
     private var canSave: Bool {
         guard let tokenValue = Self.parseTokenCount(tokens),
               let costValue = Self.parseCost(cost),
@@ -855,6 +872,9 @@ private struct GatewayLimitEditorSheet: View {
         }
         if period == "hours" {
             guard let value = Int(hours.trimmingCharacters(in: .whitespaces)), (1...8760).contains(value) else { return false }
+        }
+        if period == "account" {
+            guard parsedAccountWindow != nil else { return false }
         }
         return true
     }
@@ -885,6 +905,9 @@ private struct GatewayLimitEditorSheet: View {
                         Text(String(localized: "每月")).tag("month")
                         Text(String(localized: "每 N 天")).tag("days")
                         Text(String(localized: "每 N 小时")).tag("hours")
+                        if !viewModel.accountWindows.isEmpty || period == "account" {
+                            Text(String(localized: "跟随账号窗口")).tag("account")
+                        }
                         Text(String(localized: "累计（不自动重置）")).tag("total")
                     }
                     if period == "days" {
@@ -895,10 +918,23 @@ private struct GatewayLimitEditorSheet: View {
                         TextField(String(localized: "小时数 (1–8760)"), text: $hours)
                             .keyboardType(.numberPad)
                     }
+                    if period == "account" {
+                        if viewModel.accountWindows.isEmpty {
+                            Text(String(localized: "当前没有可用的订阅账号配额窗口"))
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.textMuted)
+                        } else {
+                            Picker(String(localized: "账号窗口"), selection: $selectedAccountWindow) {
+                                ForEach(viewModel.accountWindows) { win in
+                                    Text(win.displayLabel).tag(win.id)
+                                }
+                            }
+                        }
+                    }
                 } header: {
                     Text(String(localized: "周期"))
                 } footer: {
-                    Text(String(localized: "日/周/月按本机时区的自然窗口计算；每 N 天/小时从设置或重置时开始循环。"))
+                    Text(String(localized: "日/周/月按本机时区的自然窗口计算；每 N 天/小时从设置或重置时开始循环；跟随账号窗口会在对应订阅窗口重置时清零。"))
                 }
 
                 Section {
@@ -1059,6 +1095,11 @@ private struct GatewayLimitEditorSheet: View {
             period = limit.period
             days = limit.days.map { String($0) } ?? ""
             hours = limit.hours.map { String($0) } ?? ""
+            if let acc = limit.account, let win = limit.accountWindow, !acc.isEmpty, !win.isEmpty {
+                selectedAccountWindow = "\(acc)|\(win)"
+            } else {
+                selectedAccountWindow = viewModel.accountWindows.first?.id ?? ""
+            }
             tokens = limit.tokens.map { String($0) } ?? ""
             cost = limit.cost.map { String(format: "%g", $0) } ?? ""
             cacheReads = limit.cacheReads ?? false
@@ -1069,6 +1110,7 @@ private struct GatewayLimitEditorSheet: View {
             period = fresh
             days = fresh == "days" ? "10" : ""
             hours = fresh == "hours" ? "5" : ""
+            selectedAccountWindow = viewModel.accountWindows.first?.id ?? ""
             tokens = ""
             cost = ""
             cacheReads = false
@@ -1094,6 +1136,8 @@ private struct GatewayLimitEditorSheet: View {
 
         var dayCount: Int?
         var hourCount: Int?
+        var accountName: String?
+        var accountWindowName: String?
         if period == "days" {
             guard let value = Int(days.trimmingCharacters(in: .whitespaces)), (1...3650).contains(value) else {
                 localError = String(localized: "周期天数需为 1–3650")
@@ -1108,11 +1152,21 @@ private struct GatewayLimitEditorSheet: View {
             }
             hourCount = value
         }
+        if period == "account" {
+            guard let parsed = parsedAccountWindow else {
+                localError = String(localized: "请选择一个账号配额窗口")
+                return
+            }
+            accountName = parsed.account
+            accountWindowName = parsed.window
+        }
 
         let payload = GatewayLimitPayload(
             period: period,
             days: dayCount,
             hours: hourCount,
+            account: accountName,
+            accountWindow: accountWindowName,
             tokens: tokenValue > 0 ? tokenValue : nil,
             cost: costValue > 0 ? costValue : nil,
             cacheReads: cacheReads ? true : nil,
@@ -1313,6 +1367,8 @@ private struct GatewayKeyCard: View {
     let onCopy: () -> Void
     let onRotate: () -> Void
     let onLimit: () -> Void
+    let onRouting: (String) -> Void
+    let onMemory: (Bool) -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -1337,8 +1393,8 @@ private struct GatewayKeyCard: View {
                             .font(.system(size: 9, weight: .bold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color(hex: "8b5cf6").opacity(0.15))
-                            .foregroundStyle(Color(hex: "8b5cf6"))
+                            .background(MagpieTheme.purple.opacity(0.15))
+                            .foregroundStyle(MagpieTheme.purple)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                     if key.isReadOnly {
@@ -1359,6 +1415,21 @@ private struct GatewayKeyCard: View {
                             .foregroundStyle(MagpieTheme.accent)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
+                    if key.memory == true {
+                        Text("MEMORY")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(MagpieTheme.cyan.opacity(0.15))
+                            .foregroundStyle(MagpieTheme.cyan)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+
+                if let routing = key.routing, !routing.isEmpty {
+                    Text(String(localized: "路由覆盖：\(GroupRouting.displayName(routing))"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(MagpieTheme.accent)
                 }
 
                 if let masked = key.masked {
@@ -1428,6 +1499,34 @@ private struct GatewayKeyCard: View {
             Button(action: onLimit) {
                 Label(String(localized: "限额…"), systemImage: "gauge.with.dots.needle.33percent")
             }
+            if !key.isReadOnly && key.browser != true {
+                Menu {
+                    ForEach(GroupRouting.keyOverrides) { option in
+                        Button {
+                            onRouting(option.id)
+                        } label: {
+                            if (key.routing ?? "") == option.id {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(String(localized: "路由策略覆盖"), systemImage: "arrow.triangle.branch")
+                }
+
+                if key.lan != true && key.expires == nil {
+                    Button {
+                        onMemory(!(key.memory == true))
+                    } label: {
+                        Label(
+                            key.memory == true ? String(localized: "关闭 Memory 访问") : String(localized: "允许 Memory 访问"),
+                            systemImage: key.memory == true ? "brain.head.profile.fill" : "brain.head.profile"
+                        )
+                    }
+                }
+            }
             Button(action: onRotate) {
                 Label(String(localized: "轮换 Key"), systemImage: "arrow.triangle.2.circlepath")
             }
@@ -1494,8 +1593,20 @@ private struct GatewayCallSheet: View {
                         ProgressView(String(localized: "读取请求内容…"))
                             .padding(.vertical, 20)
                     } else if let detail {
-                        bodyCard(String(localized: "请求体"), text: detail.requestBody, truncated: detail.requestTruncated)
-                        bodyCard(String(localized: "响应体"), text: detail.responseBody, truncated: detail.responseTruncated)
+                        if detail.hidden == true {
+                            HStack(spacing: 8) {
+                                Image(systemName: "eye.slash.fill")
+                                    .foregroundStyle(MagpieTheme.amber)
+                                Text(String(localized: "服务端已开启「隐藏请求正文」，网关内存中不保留请求内容。"))
+                                    .font(.caption)
+                                    .foregroundStyle(MagpieTheme.textSecondary)
+                                Spacer(minLength: 0)
+                            }
+                            .magpieCard()
+                        } else {
+                            bodyCard(String(localized: "请求体"), text: detail.requestBody, truncated: detail.requestTruncated)
+                            bodyCard(String(localized: "响应体"), text: detail.responseBody, truncated: detail.responseTruncated)
+                        }
                     } else {
                         Text(String(localized: "这次调用的请求体已不在最近记录中。"))
                             .font(.caption)
@@ -1563,6 +1674,8 @@ private struct GatewayCallSheet: View {
 // MARK: - 全部模型
 private struct GatewayModelsSheet: View {
     let models: [GatewayModelDTO]
+    @Bindable var viewModel: GatewayViewModel
+    @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
 
@@ -1580,9 +1693,11 @@ private struct GatewayModelsSheet: View {
         NavigationStack {
             List {
                 ForEach(filtered) { model in
+                    let isOff = viewModel.agentsOff.off.contains(model.id)
+                    let keeper = viewModel.agentsOff.keep?[model.id]
                     HStack(spacing: 10) {
                         MagpieIconView(
-                            icon: model.provider,
+                            icon: model.icon ?? model.icons?.first ?? model.provider,
                             name: model.providerName ?? model.provider ?? model.id,
                             size: 26,
                             cornerRadius: 6
@@ -1590,16 +1705,34 @@ private struct GatewayModelsSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.displayName)
                                 .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(MagpieTheme.textPrimary)
+                                .foregroundStyle(isOff ? MagpieTheme.textMuted : MagpieTheme.textPrimary)
                             Text(model.id)
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(MagpieTheme.textMuted)
+                            if let keeper, !keeper.isEmpty {
+                                Text(String(localized: "正在被 \(keeper) 使用，无法关闭"))
+                                    .font(.caption2)
+                                    .foregroundStyle(MagpieTheme.amber)
+                            }
                         }
                         Spacer()
                         if model.group == true {
                             Text(String(localized: "路由组"))
                                 .font(.caption2)
                                 .foregroundStyle(MagpieTheme.purple)
+                        } else {
+                            Toggle("", isOn: Binding(
+                                get: { !isOff },
+                                set: { enabled in
+                                    guard let client = app.client else { return }
+                                    Task {
+                                        _ = await viewModel.setAgentsOff(client: client, ids: [model.id], off: !enabled)
+                                    }
+                                }
+                            ))
+                            .labelsHidden()
+                            .tint(MagpieTheme.green)
+                            .disabled(viewModel.isUpdatingAgentsOff || (keeper != nil && !(keeper?.isEmpty ?? true) && !isOff))
                         }
                     }
                 }
@@ -1610,6 +1743,11 @@ private struct GatewayModelsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(String(localized: "完成")) { dismiss() }
+                }
+            }
+            .task {
+                if let client = app.client {
+                    await viewModel.loadAgentsOff(client: client)
                 }
             }
         }

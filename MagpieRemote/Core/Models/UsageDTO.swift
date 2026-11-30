@@ -76,13 +76,14 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
     var balance: String?
     var error: String?
     var readAt: String?
+    var readError: String?
     var windows: [QuotaWindowDTO]?
 
     /// 同一 Provider 可能有多个账号，账号名必须参与标识，否则 ForEach 会收到重复 ID。
     var id: String { "\(provider)-\(name)-\(user ?? "")" }
 
     enum CodingKeys: String, CodingKey {
-        case provider, name, user, icon, plan, balance, error, readAt, windows
+        case provider, name, user, icon, plan, balance, error, readAt, readError, windows
     }
 
     init(
@@ -94,6 +95,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         balance: String? = nil,
         error: String? = nil,
         readAt: String? = nil,
+        readError: String? = nil,
         windows: [QuotaWindowDTO]? = nil
     ) {
         self.provider = provider
@@ -104,6 +106,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         self.balance = balance
         self.error = error
         self.readAt = readAt
+        self.readError = readError
         self.windows = windows
     }
 
@@ -117,6 +120,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         balance = QuotaDecoding.string(c, .balance)
         error = QuotaDecoding.string(c, .error)
         readAt = QuotaDecoding.string(c, .readAt)
+        readError = QuotaDecoding.string(c, .readError)
         if let raw = try? c.decodeIfPresent([QuotaDecoding.Lossy<QuotaWindowDTO>].self, forKey: .windows) {
             windows = raw.compactMap(\.value)
         } else {
@@ -143,6 +147,8 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         var remaining: Double?
         var resetsAt: String?
         var startsAt: String?
+        /// 窗口周期（秒）。
+        var period: Int64?
         var display: String?
         /// 已用数量（单位见 `unit`）。
         var amount: Double?
@@ -159,7 +165,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         var id: String { name }
 
         enum CodingKeys: String, CodingKey {
-            case name, used, remaining, resetsAt, startsAt, display, amount, limit, unit
+            case name, used, remaining, resetsAt, startsAt, period, display, amount, limit, unit
             case balance, runsOutAt, runsOut, aside
         }
 
@@ -169,6 +175,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
             remaining: Double? = nil,
             resetsAt: String? = nil,
             startsAt: String? = nil,
+            period: Int64? = nil,
             display: String? = nil,
             amount: Double? = nil,
             limit: Double? = nil,
@@ -183,6 +190,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
             self.remaining = remaining
             self.resetsAt = resetsAt
             self.startsAt = startsAt
+            self.period = period
             self.display = display
             self.amount = amount
             self.limit = limit
@@ -199,6 +207,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
             name = try c.decode(String.self, forKey: .name)
             used = QuotaDecoding.number(c, .used)
             remaining = QuotaDecoding.number(c, .remaining)
+            period = QuotaDecoding.number(c, .period).flatMap { Int64(exactly: $0.rounded()) }
             resetsAt = QuotaDecoding.time(c, .resetsAt)
             startsAt = QuotaDecoding.time(c, .startsAt)
             display = QuotaDecoding.string(c, .display)
@@ -209,6 +218,15 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
             runsOutAt = QuotaDecoding.time(c, .runsOutAt)
             runsOut = QuotaDecoding.number(c, .runsOut)
             aside = try? c.decodeIfPresent(Bool.self, forKey: .aside)
+        }
+
+        /// 周期的短标签，如「5h」「7d」。
+        var periodLabel: String? {
+            guard let period, period > 0 else { return nil }
+            if period % 86400 == 0 { return "\(period / 86400)d" }
+            if period % 3600 == 0 { return "\(period / 3600)h" }
+            if period >= 60 { return "\(period / 60)m" }
+            return "\(period)s"
         }
 
         // MARK: 百分比
@@ -356,6 +374,43 @@ enum QuotaFormat {
 
 // MARK: - Overview 分组
 /// `/api/usage` 的 agents / models / accounts / callerKeys 行。
+/// upstream `usage.Rates`：2% 步长对数直方图，用于计算中位输出速度（`Totals.Speed`）。
+struct UsageRatesDTO: Codable, Sendable, Hashable {
+    var s: [String: Int]?
+    var f: [String: Int]?
+
+    /// 对齐 upstream `speedHist.median()`（`histStep = 1.02`, `histZero = 400`）。
+    static func median(of hist: [String: Int]?) -> Double? {
+        guard let hist, !hist.isEmpty else { return nil }
+        let bins = hist.compactMap { (k, v) -> (bin: Int, count: Int)? in
+            guard let b = Int(k), v > 0 else { return nil }
+            return (b, v)
+        }.sorted { $0.bin < $1.bin }
+        let total = bins.reduce(0) { $0 + $1.count }
+        guard total > 0 else { return nil }
+        let lo = (total - 1) / 2
+        let hi = total / 2
+        let histLog = log(1.02)
+        var seen = 0
+        var sum = 0.0
+        var got = 0
+        for item in bins {
+            let next = seen + item.count
+            let val = exp((Double(item.bin) - 400.0 + 0.5) * histLog)
+            if lo >= seen && lo < next {
+                sum += val
+                got += 1
+            }
+            if hi >= seen && hi < next {
+                sum += val
+                got += 1
+            }
+            seen = next
+        }
+        return got > 0 ? sum / Double(got) : nil
+    }
+}
+
 struct UsageGroupDTO: Codable, Sendable, Identifiable {
     var rawID: String?
     var name: String?
@@ -373,6 +428,12 @@ struct UsageGroupDTO: Codable, Sendable, Identifiable {
     var cost: Double?
     var unpriced: Int?
     var tokens: Int?
+    var tps: Double?
+    var decodeMs: Int64?
+    var decodeOut: Int?
+    var decodeN: Int?
+    var rates: UsageRatesDTO?
+    var last: String?
 
     var id: String {
         [rawID, name, model, account, callerKeyId, provider]
@@ -382,6 +443,21 @@ struct UsageGroupDTO: Codable, Sendable, Identifiable {
 
     var totalTokens: Int {
         tokens ?? ((input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0))
+    }
+
+    /// 对齐 upstream `usage.Totals.Speed()`：优先使用单条精确值或 2% 直方图中位速度。
+    var effectiveTPS: Double? {
+        if let tps, tps > 0 { return tps }
+        if decodeN == 1, let ms = decodeMs, ms > 0, let out = decodeOut, out > 0 {
+            return Double(out) / (Double(ms) / 1000.0)
+        }
+        if let med = UsageRatesDTO.median(of: rates?.s), med > 0 {
+            return med
+        }
+        if let ms = decodeMs, ms > 0, let out = decodeOut, out > 0 {
+            return Double(out) / (Double(ms) / 1000.0)
+        }
+        return nil
     }
 
     var displayName: String {
@@ -402,11 +478,76 @@ struct UsageGroupDTO: Codable, Sendable, Identifiable {
         case calls, input, output
         case cacheRead = "cache_read"
         case cacheWrite = "cache_write"
-        case cost, unpriced, tokens
+        case cost, unpriced, tokens, tps, rates, last
+        case decodeMs = "decode_ms"
+        case decodeOut = "decode_out"
+        case decodeN = "decode_n"
     }
 }
 
 // MARK: - Requests 账本
+struct UsageModelSpeedDTO: Codable, Sendable, Identifiable, Hashable {
+    var model: String
+    var name: String?
+    var requests: Int?
+    var tps: Double?
+    var tpsN: Int?
+    var ttftMs: Int64?
+
+    var id: String { model }
+    var displayName: String { (name?.isEmpty == false) ? name! : model }
+
+    enum CodingKeys: String, CodingKey {
+        case model, name, requests, tps
+        case tpsN = "tps_n"
+        case ttftMs = "ttft_ms"
+    }
+}
+
+struct UsageProviderSpeedDTO: Codable, Sendable, Identifiable, Hashable {
+    var model: String
+    var name: String?
+    var provider: String
+    var providerName: String?
+    var icon: String?
+    var requests: Int?
+    var tps: Double?
+    var tpsN: Int?
+    var ttftMs: Int64?
+    var tries: Int?
+    var failed: Int?
+    var swapped: Int?
+
+    var id: String { "\(model)|\(provider)" }
+    var displayName: String { (name?.isEmpty == false) ? name! : model }
+    var displayProvider: String { (providerName?.isEmpty == false) ? providerName! : provider }
+
+    enum CodingKeys: String, CodingKey {
+        case model, name, provider
+        case providerName = "provider_name"
+        case icon, requests, tps
+        case tpsN = "tps_n"
+        case ttftMs = "ttft_ms"
+        case tries, failed, swapped
+    }
+}
+
+struct UsageToolCallsDTO: Codable, Sendable, Identifiable, Hashable {
+    var server: String
+    var tool: String
+    var calls: Int
+    var failed: Int?
+    var last: String?
+    var perDay: Double?
+
+    var id: String { "\(server)|\(tool)" }
+
+    enum CodingKeys: String, CodingKey {
+        case server, tool, calls, failed, last
+        case perDay = "per_day"
+    }
+}
+
 struct UsageLedgerDTO: Codable, Sendable {
     var rows: [UsageLedgerRowDTO]?
     var total: Int?
@@ -425,6 +566,9 @@ struct UsageLedgerDTO: Codable, Sendable {
     var providers: [UsageNamedDTO]?
     var accounts: [UsageAccountDTO]?
     var callerKeys: [UsageGroupDTO]?
+    var speeds: [UsageModelSpeedDTO]?
+    var providerSpeeds: [UsageProviderSpeedDTO]?
+    var tools: [UsageToolCallsDTO]?
 
     enum CodingKeys: String, CodingKey {
         case rows, total, offset, bucket, day, period
@@ -432,6 +576,9 @@ struct UsageLedgerDTO: Codable, Sendable {
         case cacheRead = "cache_read"
         case cacheWrite = "cache_write"
         case cost, unpriced, agents, providers, accounts, callerKeys
+        case speeds
+        case providerSpeeds = "provider_speeds"
+        case tools
     }
 }
 
@@ -445,6 +592,8 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
     var providerName: String?
     var model: String?
     var requested: String?
+    /// 实际发往上游厂商的模型 ID（upstream `usage.Record.Wire`）。
+    var wire: String?
     var session: String?
     var input: Int?
     var output: Int?
@@ -455,6 +604,7 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
     var status: Int?
     var error: String?
     var millis: Int64?
+    var ttft: Int64?
     var source: String?
     var callerKeyId: String?
     var callerKeyLabel: String?
@@ -488,6 +638,7 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
         case time = "t"
         case agent, agentName, icon, provider, providerName, model
         case requested = "req"
+        case wire
         case session
         case input = "in"
         case output = "out"
@@ -496,9 +647,32 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
         case cost, priced, status
         case error = "err"
         case millis = "ms"
+        case ttft = "ttft_ms"
         case source
         case callerKeyId, callerKeyLabel, access, canceled
     }
+}
+
+/// `POST /api/warm-all` 的返回：每个账号的一键预热结果。
+struct WarmAllResponseDTO: Codable, Sendable {
+    var results: [WarmAllResultDTO]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.results = (try? c.decode([WarmAllResultDTO].self, forKey: .results)) ?? []
+    }
+
+    enum CodingKeys: String, CodingKey { case results }
+}
+
+struct WarmAllResultDTO: Codable, Sendable, Identifiable, Hashable {
+    var user: String
+    var skip: String?
+    var error: String?
+
+    var id: String { user }
+
+    var isWarmed: Bool { (skip ?? "").isEmpty && (error ?? "").isEmpty }
 }
 
 struct UsageNamedDTO: Codable, Sendable, Identifiable {

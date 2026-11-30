@@ -65,9 +65,19 @@ struct SessionsView: View {
                     statsCard
                     agentFilter
 
-                    if filteredSessions.isEmpty {
+                    if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        saidSearchSection
+                    }
+
+                    if filteredSessions.isEmpty && viewModel.saidHits.isEmpty && !viewModel.isSearchingSaid {
                         emptyState
-                    } else {
+                    } else if !filteredSessions.isEmpty {
+                        if !viewModel.saidHits.isEmpty {
+                            MagpieSectionLabel(
+                                title: String(localized: "匹配标题的会话"),
+                                detail: "\(filteredSessions.count)"
+                            )
+                        }
                         MagpieGlassGroup(spacing: 10) {
                             LazyVStack(spacing: 10) {
                                 ForEach(filteredSessions, id: \.listID) { session in
@@ -83,10 +93,22 @@ struct SessionsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .padding(.bottom, 96)
+                .padding(.bottom, 24)
             }
             .magpiePageBackground()
-            .searchable(text: $searchText, prompt: String(localized: "搜索会话标题、ID 或 Agent…"))
+            .searchable(text: $searchText, prompt: String(localized: "搜索会话标题、对话内容或 Agent…"))
+            .task(id: "\(searchText)|\(selectedAgent)") {
+                let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if q.isEmpty {
+                    viewModel.saidHits = []
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(300))
+                if Task.isCancelled { return }
+                if let client = app.client {
+                    await viewModel.searchSaid(client: client, query: q, agent: selectedAgent)
+                }
+            }
             .navigationTitle(String(localized: "Sessions"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationDestination(for: SessionDTO.self) { session in
@@ -307,6 +329,54 @@ struct SessionsView: View {
         .buttonStyle(.plain)
     }
 
+    @ViewBuilder
+    private var saidSearchSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                MagpieSectionLabel(
+                    title: String(localized: "对话内容匹配"),
+                    detail: viewModel.saidHits.isEmpty ? nil : "\(viewModel.saidHits.count)\(viewModel.saidCut ? "+" : "")"
+                )
+                Spacer()
+                if viewModel.isSearchingSaid {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if !viewModel.saidHits.isEmpty {
+                LazyVStack(spacing: 8) {
+                    ForEach(viewModel.saidHits) { item in
+                        NavigationLink(value: item.asSessionDTO()) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 7) {
+                                    MagpieIconView(icon: item.agent, name: item.agent, size: 18, cornerRadius: 5)
+                                    Text(item.displayTitle)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(MagpieTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if let role = item.hit.role, !role.isEmpty {
+                                        MagpieStatusChip(text: role, color: MagpieTheme.cyan)
+                                    }
+                                }
+
+                                let before = item.hit.before ?? ""
+                                let match = item.hit.match ?? ""
+                                let after = item.hit.after ?? ""
+                                Text("\(Text(before).foregroundStyle(MagpieTheme.textMuted))\(Text(match).foregroundStyle(MagpieTheme.accent).bold())\(Text(after).foregroundStyle(MagpieTheme.textMuted))")
+                                    .font(.caption)
+                                    .lineLimit(3)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .magpieLiquidCard(padding: 11, cornerRadius: 16)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
     private var emptyState: some View {
         VStack(spacing: 12) {
             ZStack {
@@ -411,6 +481,9 @@ private struct SessionDetailView: View {
                         Text(String(localized: "完整对话流 (Transcript)"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(MagpieTheme.textMuted)
+                        if let turns = transcript?.turns, turns > 0 {
+                            MagpieStatusChip(text: String(localized: "共 \(turns) 轮"), color: MagpieTheme.cyan)
+                        }
                         Spacer()
                         if isLoadingTranscript {
                             ProgressView().controlSize(.small)
@@ -422,6 +495,28 @@ private struct SessionDetailView: View {
                             ForEach(transcript.parts) { part in
                                 messageBubble(part)
                             }
+                        }
+
+                        if transcript.cut == true {
+                            Button {
+                                loadMoreTranscript()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if viewModel.isLoadingMoreTranscript {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    Text(String(localized: "加载剩余对话"))
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .foregroundStyle(MagpieTheme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .magpieCard(padding: 0)
+                            .disabled(viewModel.isLoadingMoreTranscript)
                         }
                     } else if !isLoadingTranscript {
                         fallbackOverview
@@ -438,15 +533,27 @@ private struct SessionDetailView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button {
-                        copyMarkdown()
+                        copyMarkdown(onlySaid: false)
                     } label: {
                         Label(String(localized: "复制 Markdown"), systemImage: "doc.on.doc")
                     }
 
                     Button {
-                        exportToServer()
+                        copyMarkdown(onlySaid: true)
+                    } label: {
+                        Label(String(localized: "复制纯对话 Markdown"), systemImage: "text.quote")
+                    }
+
+                    Button {
+                        exportToServer(onlySaid: false)
                     } label: {
                         Label(String(localized: "导出到服务器 Downloads"), systemImage: "tray.and.arrow.down")
+                    }
+
+                    Button {
+                        exportToServer(onlySaid: true)
+                    } label: {
+                        Label(String(localized: "导出纯对话到 Downloads"), systemImage: "doc.text")
                     }
 
                     if let carry = session.carry, !carry.isEmpty {
@@ -516,8 +623,8 @@ private struct SessionDetailView: View {
         }
     }
 
-    /// 官方 `/api/sessions/markdown`：把整段会话导出为 Markdown 文本。
-    private func copyMarkdown() {
+    /// 官方 `/api/sessions/markdown`：把整段或纯对话内容导出为 Markdown 文本。
+    private func copyMarkdown(onlySaid: Bool = false) {
         guard let client = app.client else { return }
         isExporting = true
         Task {
@@ -525,7 +632,8 @@ private struct SessionDetailView: View {
             if let text = await viewModel.fetchMarkdown(
                 client: client,
                 agent: session.agent,
-                id: session.id
+                id: session.id,
+                onlySaid: onlySaid
             ), !text.isEmpty {
                 UIPasteboard.general.string = text
                 MagpieHaptics.success()
@@ -536,7 +644,7 @@ private struct SessionDetailView: View {
         }
     }
 
-    private func exportToServer() {
+    private func exportToServer(onlySaid: Bool = false) {
         guard let client = app.client else { return }
         isExporting = true
         Task {
@@ -544,7 +652,8 @@ private struct SessionDetailView: View {
             if let path = await viewModel.exportMarkdown(
                 client: client,
                 agent: session.agent,
-                id: session.id
+                id: session.id,
+                onlySaid: onlySaid
             ) {
                 exportPath = path
                 MagpieHaptics.success()
@@ -722,6 +831,15 @@ private struct SessionDetailView: View {
         Task {
             defer { isLoadingTranscript = false }
             self.transcript = await viewModel.fetchTranscript(client: client, agent: session.agent, id: session.id)
+        }
+    }
+
+    private func loadMoreTranscript() {
+        guard let client = app.client, let transcript else { return }
+        Task {
+            if let merged = await viewModel.loadMoreTranscript(client: client, session: session, current: transcript) {
+                self.transcript = merged
+            }
         }
     }
 }

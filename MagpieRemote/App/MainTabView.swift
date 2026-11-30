@@ -140,8 +140,12 @@ enum AppPage: String, Hashable, CaseIterable, Identifiable {
 final class TabStore {
     static let shared = TabStore()
 
-    private let storageKey = "magpie_custom_tabs_v2"
+    static let minPinned = 2
+    static let maxPinned = 4
     static let defaultPinned: [AppPage] = [.agents, .sessions, .routing, .providers]
+
+    private let defaults: UserDefaults
+    private let storageKey: String
 
     var pinnedTabs: [AppPage] {
         didSet {
@@ -149,12 +153,24 @@ final class TabStore {
         }
     }
 
-    init() {
-        if let raw = UserDefaults.standard.string(forKey: storageKey) {
+    init(defaults: UserDefaults = .standard, storageKey: String = "magpie_custom_tabs_v2") {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        if let raw = defaults.string(forKey: storageKey) {
             let keys = raw.split(separator: ",").map { String($0) }
-            let loaded = keys.compactMap { AppPage(rawValue: $0) }.filter { $0 != .more }
-            if loaded.count >= 2 {
-                self.pinnedTabs = loaded
+            var seen: Set<AppPage> = []
+            var loaded: [AppPage] = []
+            for key in keys {
+                if let page = AppPage(rawValue: key), page != .more, seen.insert(page).inserted {
+                    loaded.append(page)
+                }
+            }
+            if loaded.count >= Self.minPinned {
+                let clamped = Array(loaded.prefix(Self.maxPinned))
+                self.pinnedTabs = clamped
+                if clamped.count != loaded.count {
+                    save()
+                }
                 return
             }
         }
@@ -168,12 +184,12 @@ final class TabStore {
     func pinTab(_ page: AppPage) {
         guard page != .more else { return }
         guard !pinnedTabs.contains(page) else { return }
-        guard pinnedTabs.count < 4 else { return }
+        guard pinnedTabs.count < Self.maxPinned else { return }
         pinnedTabs.append(page)
     }
 
     func unpinTab(_ page: AppPage) {
-        guard pinnedTabs.count > 2 else { return }
+        guard pinnedTabs.count > Self.minPinned else { return }
         pinnedTabs.removeAll { $0 == page }
     }
 
@@ -187,7 +203,7 @@ final class TabStore {
 
     private func save() {
         let raw = pinnedTabs.map(\.rawValue).joined(separator: ",")
-        UserDefaults.standard.set(raw, forKey: storageKey)
+        defaults.set(raw, forKey: storageKey)
     }
 }
 
@@ -211,7 +227,8 @@ struct MainTabView: View {
     private static var initialPage: AppPage {
         #if DEBUG
         if let raw = ProcessInfo.processInfo.environment["MAGPIE_DEV_TAB"],
-           let page = AppPage(rawValue: raw) {
+           let page = AppPage(rawValue: raw),
+           page != .more {
             return page
         }
         #endif
@@ -659,7 +676,7 @@ struct TabBarCustomizationSheet: View {
 
                             Spacer()
 
-                            if store.pinnedTabs.count > 2 {
+                            if store.pinnedTabs.count > TabStore.minPinned {
                                 Button {
                                     MagpieHaptics.light()
                                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -683,7 +700,7 @@ struct TabBarCustomizationSheet: View {
                     Text(String(localized: "底部栏至少保留 2 个，最多 4 个标签，第 5 个固定为「更多」气泡。"))
                 }
 
-                // 气泡中的其他标签
+                // 菜单中的其他标签
                 if !store.unpinnedTabs.isEmpty {
                     Section {
                         ForEach(store.unpinnedTabs) { page in
@@ -701,7 +718,7 @@ struct TabBarCustomizationSheet: View {
 
                                 Spacer()
 
-                                if store.pinnedTabs.count < 4 {
+                                if store.pinnedTabs.count < TabStore.maxPinned {
                                     Button {
                                         MagpieHaptics.light()
                                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -717,9 +734,9 @@ struct TabBarCustomizationSheet: View {
                             }
                         }
                     } header: {
-                        Text(String(localized: "在「更多」气泡中显示"))
+                        Text(String(localized: "在「更多」菜单中显示"))
                     } footer: {
-                        if store.pinnedTabs.count >= 4 {
+                        if store.pinnedTabs.count >= TabStore.maxPinned {
                             Text(String(localized: "底部栏已满（4/4），移除现有标签后可添加新标签。"))
                         }
                     }
@@ -774,12 +791,12 @@ struct TabBarCustomizationSheet: View {
     }
 
     private var miniPreviewBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             ForEach(store.pinnedTabs) { tab in
                 VStack(spacing: 2) {
                     Image(systemName: tab.icon)
                         .font(.system(size: 12))
-                    Text(tab.title)
+                    Text(tab.shortTitle)
                         .font(.system(size: 8))
                         .lineLimit(1)
                 }
@@ -788,7 +805,7 @@ struct TabBarCustomizationSheet: View {
             }
 
             VStack(spacing: 2) {
-                Image(systemName: "ellipsis.circle.fill")
+                Image(systemName: "ellipsis.circle")
                     .font(.system(size: 12))
                 Text(String(localized: "更多"))
                     .font(.system(size: 8))
@@ -796,7 +813,7 @@ struct TabBarCustomizationSheet: View {
             .foregroundStyle(MagpieTheme.textMuted)
             .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.8))

@@ -11,6 +11,15 @@ struct ProviderModelDTO: Codable, Sendable, Identifiable, Hashable, CustomString
     /// 用户保留的推理档；缺省表示全部保留。
     var kept: [String]?
     var images: Bool?
+    /// 若命中 Settings 的禁用模型规则，这里记录匹配的规则串。
+    var disabled: String?
+    /// 模型制作商图标名 / 发布日期 / 是否免费 / 零成本 / 家族最佳 / 支持输入类型。
+    var maker: String?
+    var released: String?
+    var free: Bool?
+    var zero: Bool?
+    var best: Bool?
+    var inputs: [String]?
 
     init(id: String, name: String? = nil, on: Bool? = nil) {
         self.id = id
@@ -38,6 +47,13 @@ struct ProviderModelDTO: Codable, Sendable, Identifiable, Hashable, CustomString
             self.efforts = nil
             self.kept = nil
             self.images = nil
+            self.disabled = nil
+            self.maker = nil
+            self.released = nil
+            self.free = nil
+            self.zero = nil
+            self.best = nil
+            self.inputs = nil
             return
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -49,6 +65,13 @@ struct ProviderModelDTO: Codable, Sendable, Identifiable, Hashable, CustomString
         self.efforts = try container.decodeIfPresent([String].self, forKey: .efforts)
         self.kept = try container.decodeIfPresent([String].self, forKey: .kept)
         self.images = try container.decodeIfPresent(Bool.self, forKey: .images)
+        self.disabled = try container.decodeIfPresent(String.self, forKey: .disabled)
+        self.maker = try container.decodeIfPresent(String.self, forKey: .maker)
+        self.released = try container.decodeIfPresent(String.self, forKey: .released)
+        self.free = try container.decodeIfPresent(Bool.self, forKey: .free)
+        self.zero = try container.decodeIfPresent(Bool.self, forKey: .zero)
+        self.best = try container.decodeIfPresent(Bool.self, forKey: .best)
+        self.inputs = try container.decodeIfPresent([String].self, forKey: .inputs)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -61,10 +84,18 @@ struct ProviderModelDTO: Codable, Sendable, Identifiable, Hashable, CustomString
         try container.encodeIfPresent(efforts, forKey: .efforts)
         try container.encodeIfPresent(kept, forKey: .kept)
         try container.encodeIfPresent(images, forKey: .images)
+        try container.encodeIfPresent(disabled, forKey: .disabled)
+        try container.encodeIfPresent(maker, forKey: .maker)
+        try container.encodeIfPresent(released, forKey: .released)
+        try container.encodeIfPresent(free, forKey: .free)
+        try container.encodeIfPresent(zero, forKey: .zero)
+        try container.encodeIfPresent(best, forKey: .best)
+        try container.encodeIfPresent(inputs, forKey: .inputs)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, on, context, output, efforts, kept, images
+        case id, name, on, context, output, efforts, kept, images, disabled
+        case maker, released, free, zero, best, inputs
     }
 }
 
@@ -104,7 +135,43 @@ struct ProviderDTO: Codable, Sendable, Identifiable, Hashable {
     var queueLimit: Int?
     var queueWait: Int?
     var maxRPM: Int?
+    var maxImages: [String: Int]?
     var priceRate: Double?
+    /// sub2api 中转美元充值汇率，以及各 Key 的组倍率。
+    var topUpRate: Double?
+    var keyGroupRates: [String: Double]?
+    /// 嵌入与重排模型列表（不参与对话模型勾选）。
+    var retrieval: Int?
+    var embedIds: [String]?
+    var rerankIds: [String]?
+    /// Claude 订阅账号的出口地区检测结果。
+    var egress: EgressResultDTO?
+    /// 所选命名代理已被删除时的提示。
+    var proxyGone: String?
+    /// Remote magpie：自动在本机连接远端已接入的 Agent，以及备用地址列表。
+    var connectAgents: Bool?
+    var libraryShared: Bool?
+    var addresses: [String]?
+    /// 媒体生成端点与接口风格（`""` 自动 / `"openai"` / `"ark"`）。
+    var mediaURL: String?
+    var mediaAPI: String?
+    /// Provider 独立的首字超时（秒，0 表示不覆盖）。
+    var firstToken: Int?
+    /// 仅自动提供所有免费模型，定时每 6 小时刷新。
+    var freeOnly: Bool?
+    /// 中转组汇率自动刷新间隔（小时，1–168，0 为默认 6 小时）。
+    var rateReadHours: Int?
+    var keyRateFactors: [String: Double]?
+    /// 是否允许为每个 Key 单独配置余额查询凭证。
+    var keyBalanceAuth: Bool?
+    /// 按 Agent 固定使用的账号/Key 以及可选 Agent 列表。
+    var agentAccounts: [String: String]?
+    var agentChoices: [AgentAccountChoiceDTO]?
+    /// agy CLI 仅切换模式下的自动低配额切换开关及等待状态。
+    var autoSwitch: Bool?
+    var agyWait: AgyWaitDTO?
+    /// AWS Bedrock / Volcengine / Tencent 访问密钥状态。
+    var accessKey: AccessKeyDTO?
     // 官方编辑器的高级字段
     var fallback: [String]?
     var unlisted: Bool?
@@ -225,6 +292,10 @@ struct ProviderDTO: Codable, Sendable, Identifiable, Hashable {
         var protocolName: String?
         var plan: String?
         var weight: Int?
+        var rest: KeyRestDTO?
+        var rests: [KeyRestDTO]?
+        var capHeld: KeyCapStateDTO?
+        var balanceAuth: KeyBalanceAuthInfoDTO?
 
         var displayName: String {
             if let name, !name.isEmpty { return name }
@@ -245,9 +316,138 @@ struct ProviderDTO: Codable, Sendable, Identifiable, Hashable {
         enum CodingKeys: String, CodingKey {
             case id, name, masked, active, on
             case protocolName = "protocol"
-            case plan, weight
+            case plan, weight, rest, rests, capHeld, balanceAuth
         }
     }
+
+    struct KeyCapStateDTO: Codable, Sendable, Hashable {
+        var used: Double?
+        var cap: Double?
+        var back: String?
+        var free: [String]?
+    }
+
+    struct KeyBalanceAuthInfoDTO: Codable, Sendable, Hashable {
+        var user: String?
+        var token: Bool?
+    }
+
+    struct AgentAccountChoiceDTO: Codable, Sendable, Identifiable, Hashable {
+        var id: String
+        var name: String
+    }
+
+    struct AgyWaitDTO: Codable, Sendable, Hashable {
+        var from: String?
+        var to: String?
+        var app: String?
+        var pids: [Int]?
+        var plugin: String?
+    }
+
+    struct AccessKeyDTO: Codable, Sendable, Hashable {
+        var vendor: String?
+        var id: String?
+        var secretSet: Bool?
+        var tokenSet: Bool?
+    }
+
+    struct KeyRestDTO: Codable, Sendable, Hashable, Identifiable {
+        var why: String?
+        var status: Int?
+        var until: String?
+        var key: String?
+        var probed: Bool?
+        var by: String?
+        var model: String?
+        var error: String?
+        var rate: Bool?
+        /// 冷却已结束但上游限额仍在生效的提示。
+        var notice: Bool?
+        var at: String?
+
+        var id: String { "\(key ?? "")|\(model ?? "")|\(until ?? "")|\(why ?? "")" }
+    }
+}
+
+/// Claude 订阅出口地区检测结果（`egress.Result`）。
+struct EgressResultDTO: Codable, Sendable, Hashable {
+    var state: String
+    var loc: String?
+    var ip: String?
+    var mine: Bool?
+    var at: String?
+    var error: String?
+    var via: String?
+
+    var isUnsupported: Bool {
+        state == "unsupported" || state == "blocked"
+    }
+
+    var isSupported: Bool {
+        state == "ok" || state == "supported"
+    }
+}
+
+/// `POST /api/relay-check`：对中转站单模型的准确性、工具调用与速度实测结果。
+struct RelayCheckResultDTO: Codable, Sendable, Hashable {
+    var provider: String
+    var model: String
+    var parts: [RelayPartDTO]
+
+    var passedCount: Int { parts.filter { $0.ok && $0.match }.count }
+}
+
+struct RelayPartDTO: Codable, Sendable, Identifiable, Hashable {
+    var kind: String
+    var ask: String?
+    var ok: Bool
+    var match: Bool
+    var status: Int?
+    var error: String?
+    var want: String?
+    var got: String?
+    var served: String?
+    var by: String?
+    var ms: Int64
+    var ttftMs: Int64?
+    var tps: Double?
+    var input: Int?
+    var output: Int?
+    var promptChars: Int?
+    var tries: Int?
+
+    var id: String { "\(kind)-\(ask ?? "")" }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, ask, ok, match, status, error, want, got, served, by, ms
+        case ttftMs = "ttft_ms"
+        case tps, input, output
+        case promptChars = "prompt_chars"
+        case tries
+    }
+}
+
+/// 下架但仍在启用的旧插件提醒。
+struct WithdrawnPluginDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var name: String?
+    var instead: String?
+    var insteadId: String?
+    var packageName: String?
+    var spec: String?
+    var off: Bool?
+    var beside: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, instead, insteadId, spec, off, beside
+        case packageName = "package"
+    }
+}
+
+struct UnremovedProviderDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var error: String?
 }
 
 /// 预设 Provider 模板
@@ -325,6 +525,11 @@ struct ProvidersResponseDTO: Codable, Sendable {
     var presets: [PresetDTO]?
     /// 插件提供的订阅（官方 Add 面板的 plugin subs）。
     var plugins: [PluginSubDTO]?
+    var withdrawn: [WithdrawnPluginDTO]?
+    var noNew: [String]?
+    var agyMove: [String]?
+    var placed: String?
+    var unremoved: [UnremovedProviderDTO]?
 }
 
 /// 插件提供的一个订阅：登录后成为一个 Provider。
@@ -486,6 +691,8 @@ struct ProviderSaveRequest: Encodable, Sendable {
     var queueWait: Int? = nil
     var maxRPM: Int? = nil
     var priceRate: Double? = nil
+    var topUpRate: Double? = nil
+    var connectAgents: Bool? = nil
     var from: String? = nil
     // 官方编辑器的高级字段
     var unlisted: Bool? = nil
@@ -517,19 +724,33 @@ struct ProviderSaveRequest: Encodable, Sendable {
     var copyOf: String? = nil
     var contexts: [String: Int]? = nil
     var outputs: [String: Int]? = nil
+    var addresses: [String]? = nil
+    var mediaURL: String? = nil
+    var mediaAPI: String? = nil
+    var firstToken: Int? = nil
+    var freeOnly: Bool? = nil
+    var rateReadHours: Int? = nil
+    var keyRateFactors: [String: Double]? = nil
+    var accessKeyID: String? = nil
+    var secretAccessKey: String? = nil
+    var sessionToken: String? = nil
+    var clearAccessKey: Bool? = nil
+    var clearSessionToken: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, preset, key, chat, responses, anthropic, gemini, baseAPI
         case isNew = "new"
         case searches, unredacted, models, proxy, routing, affinity, sink
         case useFirst, noStandIn, maxConcurrency, queueLimit, queueWait, maxRPM
-        case priceRate, from
+        case priceRate, topUpRate, connectAgents, from
         case unlisted, noModels, bestInFamily, listOff
         case headers, extraBody, replyHeaders, passHeaders
         case insecureTLS, http1, socket, limitRestOff
         case passUserAgent, authHeader, nativeCompaction, passErrors
         case modelsURL, balanceURL, balancePath, balanceMethod, balanceToken
         case keysUrl, website, fallback, vertex, copyOf, contexts, outputs
+        case addresses, mediaURL, mediaAPI, firstToken, freeOnly, rateReadHours, keyRateFactors
+        case accessKeyID, secretAccessKey, sessionToken, clearAccessKey, clearSessionToken
     }
 
     /// 只发送编辑器里有确切值的键：nil 表示「沿用服务端原值」，
@@ -560,6 +781,8 @@ struct ProviderSaveRequest: Encodable, Sendable {
         try c.encodeIfPresent(queueWait, forKey: .queueWait)
         try c.encodeIfPresent(maxRPM, forKey: .maxRPM)
         try c.encodeIfPresent(priceRate, forKey: .priceRate)
+        try c.encodeIfPresent(topUpRate, forKey: .topUpRate)
+        try c.encodeIfPresent(connectAgents, forKey: .connectAgents)
         try c.encodeIfPresent(from, forKey: .from)
         try c.encodeIfPresent(unlisted, forKey: .unlisted)
         try c.encodeIfPresent(noModels, forKey: .noModels)
@@ -589,6 +812,18 @@ struct ProviderSaveRequest: Encodable, Sendable {
         try c.encodeIfPresent(copyOf, forKey: .copyOf)
         try c.encodeIfPresent(contexts, forKey: .contexts)
         try c.encodeIfPresent(outputs, forKey: .outputs)
+        try c.encodeIfPresent(addresses, forKey: .addresses)
+        try c.encodeIfPresent(mediaURL, forKey: .mediaURL)
+        try c.encodeIfPresent(mediaAPI, forKey: .mediaAPI)
+        try c.encodeIfPresent(firstToken, forKey: .firstToken)
+        try c.encodeIfPresent(freeOnly, forKey: .freeOnly)
+        try c.encodeIfPresent(rateReadHours, forKey: .rateReadHours)
+        try c.encodeIfPresent(keyRateFactors, forKey: .keyRateFactors)
+        try c.encodeIfPresent(accessKeyID, forKey: .accessKeyID)
+        try c.encodeIfPresent(secretAccessKey, forKey: .secretAccessKey)
+        try c.encodeIfPresent(sessionToken, forKey: .sessionToken)
+        try c.encodeIfPresent(clearAccessKey, forKey: .clearAccessKey)
+        try c.encodeIfPresent(clearSessionToken, forKey: .clearSessionToken)
     }
 }
 
@@ -601,6 +836,75 @@ struct ProviderKeyResponseDTO: Codable, Sendable {
 struct ProviderListResponseDTO: Codable, Sendable {
     var models: [ProviderListedModelDTO]?
     var retrieval: Int?
+    var embedIds: [String]?
+    var rerankIds: [String]?
+
+    var retrievalCount: Int {
+        let sum = (embedIds?.count ?? 0) + (rerankIds?.count ?? 0)
+        return sum > 0 ? sum : (retrieval ?? 0)
+    }
+}
+
+/// `GET /api/provider-keys?provider=<id>`：可访问此 Provider 的网关密钥及范围。
+struct ProviderGatewayKeysResponseDTO: Codable, Sendable {
+    var keys: [ProviderGatewayKeyDTO]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.keys = (try? c.decode([ProviderGatewayKeyDTO].self, forKey: .keys)) ?? []
+    }
+
+    enum CodingKeys: String, CodingKey { case keys }
+}
+
+struct ProviderGatewayKeyDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var off: Bool?
+    var reach: String
+    var only: Bool?
+    var via: [String]?
+}
+
+/// `GET /api/claude/screens`：后台隐藏运行的 Claude Code 进程与屏幕状态。
+struct ClaudeRunsDTO: Codable, Sendable, Hashable {
+    var object: String?
+    var runs: [ClaudeRunDTO]
+    var live: Int?
+    var most: Int?
+    var mostWhy: String?
+    var idleMost: Int?
+    var idleFor: Int64?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.object = try? c.decodeIfPresent(String.self, forKey: .object)
+        self.runs = (try? c.decode([ClaudeRunDTO].self, forKey: .runs)) ?? []
+        self.live = try? c.decodeIfPresent(Int.self, forKey: .live)
+        self.most = try? c.decodeIfPresent(Int.self, forKey: .most)
+        self.mostWhy = try? c.decodeIfPresent(String.self, forKey: .mostWhy)
+        self.idleMost = try? c.decodeIfPresent(Int.self, forKey: .idleMost)
+        self.idleFor = try? c.decodeIfPresent(Int64.self, forKey: .idleFor)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case object, runs, live, most, mostWhy, idleMost, idleFor
+    }
+}
+
+struct ClaudeRunDTO: Codable, Sendable, Identifiable, Hashable {
+    var pid: Int
+    var model: String
+    var account: String?
+    var state: String
+    var since: String?
+    var started: String?
+    var ends: String?
+    var rss: Int64?
+    var screen: [String]?
+    var screenWhy: String?
+
+    var id: Int { pid }
 }
 
 struct ProviderListedModelDTO: Codable, Sendable, Identifiable, Hashable {

@@ -17,6 +17,8 @@ struct GroupDetailView: View {
     @State private var showingEdit = false
     @State private var showingShare = false
     @State private var showingDelete = false
+    @State private var testingMembers: Set<String> = []
+    @State private var memberTestResults: [String: ProviderTestResultDTO] = [:]
 
     private var group: GroupDTO? {
         activeVM.group(ref: groupRef)
@@ -27,6 +29,23 @@ struct GroupDetailView: View {
             VStack(spacing: 16) {
                 if let group {
                     headerCard(group)
+                    if let cf = group.classifierFailed, !cf.error.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(MagpieTheme.amber)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(String(localized: "上次意图分类失败"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(MagpieTheme.textPrimary)
+                                Text(cf.error)
+                                    .font(.caption2)
+                                    .foregroundStyle(MagpieTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .magpieCard(padding: 12)
+                    }
                     strategyCard(group)
                     if group.routing == "manual" {
                         pickCard(group)
@@ -123,10 +142,10 @@ struct GroupDetailView: View {
                         if group.isAuto {
                             MagpieStatusChip(text: "AUTO", color: MagpieTheme.accent)
                         }
-                        if group.unlisted == true {
+                        if group.unlists == true {
                             MagpieStatusChip(text: String(localized: "仅路由组"), color: MagpieTheme.cyan)
                         }
-                        if group.off == true {
+                        if group.disabled == true {
                             MagpieStatusChip(text: String(localized: "已停用"), color: MagpieTheme.amber)
                         }
                         if group.ready == true {
@@ -137,6 +156,12 @@ struct GroupDetailView: View {
                     Text(group.ref)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(MagpieTheme.textMuted)
+
+                    if let from = activeVM.fromLinks[group.id] {
+                        Text(String(localized: "导入自：\(from.title ?? from.id) (v\(from.version))"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.cyan)
+                    }
                 }
 
                 Spacer()
@@ -268,7 +293,12 @@ struct GroupDetailView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(info.enumerated()), id: \.element.id) { index, member in
-                        memberRow(member, index: index, isPicked: group.picked == member.id)
+                        memberRow(
+                            member,
+                            index: index,
+                            isPicked: group.picked == member.id,
+                            isOff: group.off?.contains(member.id) == true
+                        )
                         if index < info.count - 1 {
                             Divider().background(MagpieTheme.borderSubtle).padding(.leading, 58)
                         }
@@ -279,7 +309,7 @@ struct GroupDetailView: View {
         }
     }
 
-    private func memberRow(_ member: GroupMemberDTO, index: Int, isPicked: Bool) -> some View {
+    private func memberRow(_ member: GroupMemberDTO, index: Int, isPicked: Bool, isOff: Bool) -> some View {
         HStack(spacing: 11) {
             Text("\(index + 1)")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
@@ -306,11 +336,19 @@ struct GroupDetailView: View {
                     if member.group == true {
                         MagpieStatusChip(text: String(localized: "嵌套组"), color: MagpieTheme.purple)
                     }
+                    if isOff {
+                        MagpieStatusChip(text: String(localized: "已停用"), color: MagpieTheme.amber)
+                    }
                     if member.providerOff == true {
                         MagpieStatusChip(text: String(localized: "提供方已停用"), color: MagpieTheme.amber)
                     }
                     if member.free == true {
                         MagpieStatusChip(text: "FREE", color: MagpieTheme.green)
+                    }
+                    if member.ultra == true {
+                        MagpieStatusChip(text: "ULTRA", color: MagpieTheme.purple)
+                    } else if member.fast == true {
+                        MagpieStatusChip(text: "FAST", color: MagpieTheme.cyan)
                     }
                     if isPicked {
                         MagpieStatusChip(text: String(localized: "已指定"), color: MagpieTheme.accent, icon: "checkmark")
@@ -327,10 +365,41 @@ struct GroupDetailView: View {
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(MagpieTheme.textMuted.opacity(0.85))
                     }
+                    if let result = memberTestResults[member.id] {
+                        if result.succeeded {
+                            Text("\(Int(result.ms ?? 0))ms ✓")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.green)
+                        } else {
+                            Text(result.error ?? String(localized: "失败"))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.red)
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
 
             Spacer(minLength: 4)
+
+            if member.canTestIndividually {
+                Button {
+                    testMember(member)
+                } label: {
+                    if testingMembers.contains(member.id) {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text(String(localized: "测试"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(MagpieTheme.accentSoft, in: Capsule())
+                            .foregroundStyle(MagpieTheme.accent)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(testingMembers.contains(member.id))
+            }
 
             if !member.isReady {
                 Text(String(localized: "未就绪"))
@@ -341,6 +410,19 @@ struct GroupDetailView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .opacity(member.isReady ? 1 : 0.75)
+    }
+
+    private func testMember(_ member: GroupMemberDTO) {
+        guard let client = app.client, let providerID = member.provider else { return }
+        let modelID = member.of ?? member.model ?? member.id
+        testingMembers.insert(member.id)
+        Task {
+            defer { testingMembers.remove(member.id) }
+            if let result = await activeVM.testMember(client: client, providerID: providerID, modelID: modelID) {
+                memberTestResults[member.id] = result
+                if result.succeeded { MagpieHaptics.success() } else { MagpieHaptics.medium() }
+            }
+        }
     }
 
     // MARK: - 嵌套组
@@ -381,7 +463,7 @@ struct GroupDetailView: View {
     private func footerActions(_ group: GroupDTO) -> some View {
         VStack(spacing: 10) {
             Toggle(isOn: Binding(
-                get: { !(group.off ?? false) },
+                get: { !(group.disabled ?? false) },
                 set: { on in
                     guard let client = app.client else { return }
                     Task { _ = await activeVM.switchGroup(client: client, id: group.id, on: on) }

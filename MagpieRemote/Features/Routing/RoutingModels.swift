@@ -104,19 +104,6 @@ struct GatewayUsageItemDTO: Codable, Sendable, Hashable {
     }
 }
 
-struct GatewayRouteAttemptDTO: Decodable, Sendable, Hashable {
-    let id: String
-    let model: String?
-    let done: Bool
-    let status: Int?
-    let fail: String?
-
-    var isSuccessful: Bool {
-        guard done, let status else { return false }
-        return status < 400 && (fail ?? "").isEmpty
-    }
-}
-
 /// 单次路由决策的完整实体（原版 routeJSON / gateway.Route）
 struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
     var id: Int64
@@ -127,7 +114,6 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
     var provider: String?
     var group: GatewayGroupRefDTO?
     var order: [GatewayWeighedDTO]?
-    var tries: [GatewayRouteAttemptDTO]?
     var done: Bool?
     var status: Int?
     var error: String?
@@ -146,18 +132,21 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
     var parentSession: String?
     var moved: GatewayMoveDTO?
     var served: String?
+    var firstReasoning: Int64?
+    var reasoningHidden: Bool?
+    var tries: [GatewayTryDTO]?
     var usage: [GatewayUsageItemDTO]?
 
     /// 解码时解析一次的时间，供排序、分组与渲染复用，避免反复创建 ISO8601 formatter。
     private(set) var parsedDate: Date?
 
     enum CodingKeys: String, CodingKey {
-        case id, seq, time, agent, model, provider, group, order, tries, done, status
+        case id, seq, time, agent, model, provider, group, order, done, status
         case error, canceled, ms, millis, ttft, contentAt, tokens, out, cost, priced, kind
         case callerKeyName, session, sessionTitle, parentSession
         case legacyCallerKeyName = "caller_key_name"
         case legacyParentSession = "parent_session"
-        case moved, served, usage
+        case moved, served, firstReasoning, reasoningHidden, tries, usage
     }
 
     init(from decoder: Decoder) throws {
@@ -171,7 +160,6 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
         self.provider = try? c.decodeIfPresent(String.self, forKey: .provider)
         self.group = try? c.decodeIfPresent(GatewayGroupRefDTO.self, forKey: .group)
         self.order = try? c.decodeIfPresent([GatewayWeighedDTO].self, forKey: .order)
-        self.tries = try? c.decodeIfPresent([GatewayRouteAttemptDTO].self, forKey: .tries)
         self.done = try? c.decodeIfPresent(Bool.self, forKey: .done)
         self.status = try? c.decodeIfPresent(Int.self, forKey: .status)
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
@@ -193,7 +181,17 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
             ?? (try? c.decodeIfPresent(String.self, forKey: .legacyParentSession))
         self.moved = try? c.decodeIfPresent(GatewayMoveDTO.self, forKey: .moved)
         self.served = try? c.decodeIfPresent(String.self, forKey: .served)
+        self.firstReasoning = try? c.decodeIfPresent(Int64.self, forKey: .firstReasoning)
+        self.reasoningHidden = try? c.decodeIfPresent(Bool.self, forKey: .reasoningHidden)
+        self.tries = try? c.decodeIfPresent([GatewayTryDTO].self, forKey: .tries)
         self.usage = try? c.decodeIfPresent([GatewayUsageItemDTO].self, forKey: .usage)
+    }
+
+    /// 实际发往上游厂商的模型 ID（当与 `model` 不同时展示，upstream `Try.Wire`）。
+    var effectiveWireModel: String? {
+        guard let wire = tries?.last(where: { !($0.wire ?? "").isEmpty })?.wire,
+              !wire.isEmpty, wire != model else { return nil }
+        return wire
     }
 
     var isError: Bool { !(error ?? "").isEmpty || ((status ?? 0) >= 400) }
@@ -206,15 +204,15 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
         return tries.dropFirst().contains { $0.id != first.id || $0.model != first.model }
     }
 
-    var focusedAttempt: GatewayRouteAttemptDTO? {
-        if isPending { return tries?.last(where: { !$0.done }) }
+    var focusedAttempt: GatewayTryDTO? {
+        if isPending { return tries?.last(where: { $0.done == false }) }
         return tries?.first(where: \.isSuccessful) ?? tries?.last
     }
 
     var focusedAccountIndex: Int? {
-        guard let attempt = focusedAttempt, !attempt.id.isEmpty, let order else { return nil }
-        return order.firstIndex { $0.id == attempt.id && $0.model == attempt.model }
-            ?? order.firstIndex { $0.id == attempt.id }
+        guard let attempt = focusedAttempt, let id = attempt.id, !id.isEmpty, let order else { return nil }
+        return order.firstIndex { $0.id == id && $0.model == attempt.model }
+            ?? order.firstIndex { $0.id == id }
     }
 
     var date: Date? { parsedDate }
@@ -261,6 +259,45 @@ struct GatewayMoveDTO: Codable, Sendable, Hashable {
     var why: String?
 }
 
+/// 单次尝试上游的详细记录（`gateway.Try`）。
+struct GatewayTryDTO: Codable, Sendable, Hashable {
+    var id: String?
+    var provider: String?
+    var model: String?
+    var wire: String?
+    var served: String?
+    var swapped: Bool?
+    var routed: Bool?
+    var upstream: String?
+    var done: Bool?
+    var status: Int?
+    var error: String?
+    var fail: String?
+    var millis: Int64?
+    var ttft: Int64?
+    var firstReasoning: Int64?
+    var reasoningHidden: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, provider, model, wire, served, swapped, routed, upstream, done, status, error, fail
+        case millis = "ms"
+        case ttft, firstReasoning, reasoningHidden
+    }
+
+    /// 这次尝试已结束且拿到了成功响应。
+    var isSuccessful: Bool {
+        guard done == true, let status else { return false }
+        return status < 400 && (fail ?? "").isEmpty
+    }
+}
+
+struct GatewaySeatPriceDTO: Codable, Sendable, Hashable {
+    var input: Double?
+    var output: Double?
+    var cacheRead: Double?
+    var peak: Bool?
+}
+
 /// 决策权衡链路中的每个候选账号/席位
 struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
     var id: String
@@ -272,6 +309,7 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
     var model: String?
     var fixed: String?
     var fast: Bool?
+    var ultra: Bool?
     var fallback: Bool?
     /// 网关的休息记录：可能是 true，也可能是一个带 why / status / until 的对象。
     var rest: JSONValue?
@@ -293,11 +331,18 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
     var lapse: String?
     var rank: Int?
     var shared: Bool?
+    var context: Int?
+    var lateTtft: Double?
+    var lateTps: Double?
+    var credits: Bool?
+    var creditsLast: Bool?
+    var price: GatewaySeatPriceDTO?
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, name, icon, who, kind, model, fixed, fast, fallback
+        case id, provider, name, icon, who, kind, model, fixed, fast, ultra, fallback
         case rest, balance, routing, why, used, known, reserve, aside, agent
         case plan, amount, limit, unit, due, renews, soon, lapse, rank, shared
+        case context, lateTtft, lateTps, credits, creditsLast, price
     }
 
     init(from decoder: Decoder) throws {
@@ -311,6 +356,7 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
         self.model = try? c.decodeIfPresent(String.self, forKey: .model)
         self.fixed = try? c.decodeIfPresent(String.self, forKey: .fixed)
         self.fast = try? c.decodeIfPresent(Bool.self, forKey: .fast)
+        self.ultra = try? c.decodeIfPresent(Bool.self, forKey: .ultra)
         self.fallback = try? c.decodeIfPresent(Bool.self, forKey: .fallback)
         self.rest = try? c.decodeIfPresent(JSONValue.self, forKey: .rest)
         self.balance = try? c.decodeIfPresent(String.self, forKey: .balance)
@@ -331,6 +377,12 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
         self.lapse = try? c.decodeIfPresent(String.self, forKey: .lapse)
         self.rank = try? c.decodeIfPresent(Int.self, forKey: .rank)
         self.shared = try? c.decodeIfPresent(Bool.self, forKey: .shared)
+        self.context = try? c.decodeIfPresent(Int.self, forKey: .context)
+        self.lateTtft = try? c.decodeIfPresent(Double.self, forKey: .lateTtft)
+        self.lateTps = try? c.decodeIfPresent(Double.self, forKey: .lateTps)
+        self.credits = try? c.decodeIfPresent(Bool.self, forKey: .credits)
+        self.creditsLast = try? c.decodeIfPresent(Bool.self, forKey: .creditsLast)
+        self.price = try? c.decodeIfPresent(GatewaySeatPriceDTO.self, forKey: .price)
     }
 
     var usedPercent: Int? {

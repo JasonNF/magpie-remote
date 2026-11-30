@@ -7,6 +7,8 @@ struct GatewayLimitPayload: Encodable, Sendable {
     var period: String
     var days: Int?
     var hours: Int?
+    var account: String?
+    var accountWindow: String?
     var tokens: Int64?
     var cost: Double?
     var cacheReads: Bool?
@@ -20,10 +22,13 @@ final class GatewayViewModel {
     var gateway: GatewayStateDTO?
     var models: [GatewayModelDTO] = []
     var accounts: [GatewayModelDTO] = []
+    var accountWindows: [GatewayAccountWindowDTO] = []
     var accountGroups: [GatewayAccountGroupDTO] = []
+    var agentsOff = AgentsOffDTO()
     var callDetail: GatewayCallDetailDTO?
     var isLoading = false
     var isOperating = false
+    var isUpdatingAgentsOff = false
     var errorMessage: String?
 
     func load(client: MagpieAPIClient) async {
@@ -63,6 +68,18 @@ final class GatewayViewModel {
             accounts = res.accounts ?? []
         } catch {
             // 模型列表失败不阻断其他区域
+        }
+    }
+
+    func loadAccountWindows(client: MagpieAPIClient) async {
+        do {
+            let res: GatewayAccountWindowsResponseDTO = try await client.send(
+                .get("/api/caller-keys/account-windows"),
+                as: GatewayAccountWindowsResponseDTO.self
+            )
+            accountWindows = res.windows
+        } catch {
+            // 账号窗口列表失败不阻断
         }
     }
 
@@ -141,6 +158,37 @@ final class GatewayViewModel {
         await load(client: client)
         await loadGateway(client: client)
         await loadModels(client: client)
+        await loadAccountWindows(client: client)
+        await loadAgentsOff(client: client)
+    }
+
+    func loadAgentsOff(client: MagpieAPIClient) async {
+        if let res = try? await client.send(.get("/api/agents-off"), as: AgentsOffDTO.self) {
+            agentsOff = res
+        }
+    }
+
+    func setAgentsOff(client: MagpieAPIClient, ids: [String], off: Bool) async -> Bool {
+        guard !ids.isEmpty else { return false }
+        isUpdatingAgentsOff = true
+        errorMessage = nil
+        defer { isUpdatingAgentsOff = false }
+        do {
+            struct Body: Encodable {
+                let IDs: [String]
+                let Off: Bool
+            }
+            let updated: AgentsOffDTO = try await client.send(
+                .post("/api/agents-off", body: Body(IDs: ids, Off: off)),
+                as: AgentsOffDTO.self
+            )
+            agentsOff = updated
+            MagpieHaptics.light()
+            return true
+        } catch {
+            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            return false
+        }
     }
 
     func loadCall(client: MagpieAPIClient, id: Int64) async -> GatewayCallDetailDTO? {
@@ -293,6 +341,44 @@ final class GatewayViewModel {
             return true
         } catch {
             errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    func setRouting(client: MagpieAPIClient, keyID: String, routing: String) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        do {
+            struct Body: Encodable { var key: String; var routing: String }
+            let res: GatewayKeysResponseDTO = try await client.send(
+                .post("/api/caller-keys/routing-key", body: Body(key: keyID, routing: routing)),
+                as: GatewayKeysResponseDTO.self
+            )
+            self.keys = res.keys
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            return false
+        }
+    }
+
+    func setMemory(client: MagpieAPIClient, keyID: String, memory: Bool) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        do {
+            struct Body: Encodable { var key: String; var memory: Bool }
+            let res: GatewayKeysResponseDTO = try await client.send(
+                .post("/api/caller-keys/memory-key", body: Body(key: keyID, memory: memory)),
+                as: GatewayKeysResponseDTO.self
+            )
+            self.keys = res.keys
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
             return false
         }
     }

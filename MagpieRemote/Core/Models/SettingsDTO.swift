@@ -4,21 +4,30 @@ import Foundation
 /// 具备高度健壮的容错解码设计，对任意未知或类型变动字段平滑兜底，杜绝解析崩溃。
 struct SettingsDTO: Codable, Sendable, Hashable {
     // 通用外观与偏好
+    var name: String?
+    var nameEnv: String?
     var theme: String?
     var lang: String?
     var currency: String?
     var tray: String?
     var sessionTerminal: String?
     var updateEvery: Int?
+    var updateChannel: String?
     var textSize: Int?
     var dayStart: Int?
     var quotaLeft: Bool?
     var chineseUnits: Bool?
+    var contrast: String?
+    var inUncached: Bool?
+    var timeZone: String?
 
     // 网络与共享
     var lan: Bool?
     var lanKeyId: String?
     var gatewayConversations: Bool?
+    var proxyNow: String?
+    var proxySource: String?
+    var proxies: [SavedProxyDTO]?
 
     // 隐私与脱敏
     var redact: Bool?
@@ -26,24 +35,53 @@ struct SettingsDTO: Codable, Sendable, Hashable {
     var redactModel: Bool?
     var redactShape: Bool?
     var redactModelName: String?
+    var redactModelDir: String?
+    var redactWordsAnyCase: Bool?
+    var hideRequestText: Bool?
 
     // 专属优化与状态
     var claudeCacheEnabled: Bool?
     var claudeCacheKnobs: [ClaudeCacheKnobDTO]?
     var claudeAttributionOff: Bool?
     var claudeAttributionRaw: String?
+    var claudeNoExtraUsage: Bool?
+    var claudeRegionHold: Bool?
+    var claudeWaysOut: [String]?
     var visionAutoModel: String?
+    var imageResolution: String?
+    var bareModelIDs: Bool?
+    var bareModelIDsOnly: Bool?
+    var codexSuggestions: String?
+    var codexResetDaysLeast: Int?
+    var codexResetDaysMost: Int?
+    var codexResetWait: Int?
+    var agentCompactPcts: [String: Int]?
+    var picksJoin: [String]?
+    var routerAllTools: Bool?
+    var routerNoCode: Bool?
+    var requestArchiveMB: Int?
+    var trayAnthropicMark: Bool?
     var version: String?
     var gateway: String?
     var dir: String?
 
-    // 官方设置页其余可确认的开关
+    // 推送告警通道（密钥不回传，仅回传已设置标志）
+    var barkKeySet: Bool?
+    var barkServer: String?
+    var barkDaily: String?
+    var telegramChat: String?
+    var telegramSet: Bool?
+    var discordSet: Bool?
+
+    // 官方设置页其余可确认的开关与状态
     var awake: Bool?
     var fullContext: Bool?
     var codexAgentsV1: Bool?
     var trayUsageEvery: Int?
     var quotaReads: String?
     var plainNames: Bool?
+    var gpuRendering: Bool?
+    var inContainer: Bool?
 
     // 可观测性（OTLP 导出，官方 otel 插件）
     var otel: OtelSettingsDTO?
@@ -99,18 +137,36 @@ struct SettingsDTO: Codable, Sendable, Hashable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
+        self.name = try? container.decodeIfPresent(String.self, forKey: .name)
+        self.nameEnv = try? container.decodeIfPresent(String.self, forKey: .nameEnv)
         self.theme = try? container.decodeIfPresent(String.self, forKey: .theme)
         self.lang = try? container.decodeIfPresent(String.self, forKey: .lang)
         self.currency = try? container.decodeIfPresent(String.self, forKey: .currency)
         self.sessionTerminal = try? container.decodeIfPresent(String.self, forKey: .sessionTerminal)
+        self.updateChannel = try? container.decodeIfPresent(String.self, forKey: .updateChannel)
         self.lan = try? container.decodeIfPresent(Bool.self, forKey: .lan)
         self.lanKeyId = try? container.decodeIfPresent(String.self, forKey: .lanKeyId)
         self.gatewayConversations = try? container.decodeIfPresent(Bool.self, forKey: .gatewayConversations)
+        self.proxyNow = try? container.decodeIfPresent(String.self, forKey: .proxyNow)
+        self.proxySource = try? container.decodeIfPresent(String.self, forKey: .proxySource)
+        self.proxies = try? container.decodeIfPresent([SavedProxyDTO].self, forKey: .proxies)
         self.redact = try? container.decodeIfPresent(Bool.self, forKey: .redact)
         self.redactPersonal = try? container.decodeIfPresent(Bool.self, forKey: .redactPersonal)
         self.redactModel = try? container.decodeIfPresent(Bool.self, forKey: .redactModel)
         self.redactShape = try? container.decodeIfPresent(Bool.self, forKey: .redactShape)
         self.redactModelName = try? container.decodeIfPresent(String.self, forKey: .redactModelName)
+        self.redactModelDir = try? container.decodeIfPresent(String.self, forKey: .redactModelDir)
+        self.redactWordsAnyCase = try? container.decodeIfPresent(Bool.self, forKey: .redactWordsAnyCase)
+        self.claudeNoExtraUsage = try? container.decodeIfPresent(Bool.self, forKey: .claudeNoExtraUsage)
+        self.claudeRegionHold = try? container.decodeIfPresent(Bool.self, forKey: .claudeRegionHold)
+        self.imageResolution = try? container.decodeIfPresent(String.self, forKey: .imageResolution)
+        self.bareModelIDs = try? container.decodeIfPresent(Bool.self, forKey: .bareModelIDs)
+        self.bareModelIDsOnly = try? container.decodeIfPresent(Bool.self, forKey: .bareModelIDsOnly)
+        self.codexSuggestions = try? container.decodeIfPresent(String.self, forKey: .codexSuggestions)
+        self.routerAllTools = try? container.decodeIfPresent(Bool.self, forKey: .routerAllTools)
+        self.routerNoCode = try? container.decodeIfPresent(Bool.self, forKey: .routerNoCode)
+        self.requestArchiveMB = try? container.decodeIfPresent(Int.self, forKey: .requestArchiveMB)
+        self.trayAnthropicMark = try? container.decodeIfPresent(Bool.self, forKey: .trayAnthropicMark)
         self.version = try? container.decodeIfPresent(String.self, forKey: .version)
         self.gateway = try? container.decodeIfPresent(String.self, forKey: .gateway)
         self.dir = try? container.decodeIfPresent(String.self, forKey: .dir)
@@ -118,6 +174,24 @@ struct SettingsDTO: Codable, Sendable, Hashable {
         self.dayStart = try? container.decodeIfPresent(Int.self, forKey: .dayStart)
         self.quotaLeft = try? container.decodeIfPresent(Bool.self, forKey: .quotaLeft)
         self.chineseUnits = try? container.decodeIfPresent(Bool.self, forKey: .chineseUnits)
+        self.contrast = try? container.decodeIfPresent(String.self, forKey: .contrast)
+        self.inUncached = try? container.decodeIfPresent(Bool.self, forKey: .inUncached)
+        self.timeZone = try? container.decodeIfPresent(String.self, forKey: .timeZone)
+        self.hideRequestText = try? container.decodeIfPresent(Bool.self, forKey: .hideRequestText)
+        self.claudeWaysOut = try? container.decodeIfPresent([String].self, forKey: .claudeWaysOut)
+        self.codexResetDaysLeast = try? container.decodeIfPresent(Int.self, forKey: .codexResetDaysLeast)
+        self.codexResetDaysMost = try? container.decodeIfPresent(Int.self, forKey: .codexResetDaysMost)
+        self.codexResetWait = try? container.decodeIfPresent(Int.self, forKey: .codexResetWait)
+        self.agentCompactPcts = try? container.decodeIfPresent([String: Int].self, forKey: .agentCompactPcts)
+        self.picksJoin = try? container.decodeIfPresent([String].self, forKey: .picksJoin)
+        self.barkKeySet = try? container.decodeIfPresent(Bool.self, forKey: .barkKeySet)
+        self.barkServer = try? container.decodeIfPresent(String.self, forKey: .barkServer)
+        self.barkDaily = try? container.decodeIfPresent(String.self, forKey: .barkDaily)
+        self.telegramChat = try? container.decodeIfPresent(String.self, forKey: .telegramChat)
+        self.telegramSet = try? container.decodeIfPresent(Bool.self, forKey: .telegramSet)
+        self.discordSet = try? container.decodeIfPresent(Bool.self, forKey: .discordSet)
+        self.gpuRendering = try? container.decodeIfPresent(Bool.self, forKey: .gpuRendering)
+        self.inContainer = try? container.decodeIfPresent(Bool.self, forKey: .inContainer)
 
         // tray: 支持 String 或 Bool
         if let str = try? container.decodeIfPresent(String.self, forKey: .tray) {
@@ -162,19 +236,112 @@ struct SettingsDTO: Codable, Sendable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, lang, currency, tray, sessionTerminal, updateEvery, textSize
-        case dayStart, quotaLeft, chineseUnits
-        case lan, lanKeyId, gatewayConversations
+        case name, nameEnv, theme, lang, currency, tray, sessionTerminal, updateEvery, updateChannel, textSize
+        case dayStart, quotaLeft, chineseUnits, contrast, inUncached, timeZone
+        case lan, lanKeyId, gatewayConversations, proxyNow, proxySource, proxies
         case redact, redactPersonal, redactModel
-        case redactShape, redactModelName
+        case redactShape, redactModelName, redactModelDir, redactWordsAnyCase, hideRequestText
         case claudeCacheEnabled = "claudeCache"
         case claudeAttributionOff = "claudeAttribution"
         case claudeAttributionRaw
+        case claudeNoExtraUsage, claudeRegionHold, claudeWaysOut
         case visionAutoModel = "visionAuto"
+        case imageResolution, bareModelIDs, bareModelIDsOnly, codexSuggestions
+        case codexResetDaysLeast, codexResetDaysMost, codexResetWait, agentCompactPcts, picksJoin
+        case routerAllTools, routerNoCode, requestArchiveMB, trayAnthropicMark
         case version, gateway, dir
+        case barkKeySet, barkServer, barkDaily, telegramChat, telegramSet, discordSet
         case awake = "\u{6B}\u{65}\u{65}\u{70}\u{41}\u{77}\u{61}\u{6B}\u{65}"
-        case fullContext, codexAgentsV1, trayUsageEvery, quotaReads, plainNames
+        case fullContext, codexAgentsV1, trayUsageEvery, quotaReads, plainNames, gpuRendering, inContainer
         case otel
+    }
+}
+
+/// 命名代理（支持 HTTP / SOCKS5 / SSH，`savedProxyJSON`）。
+struct SavedProxyDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var url: String
+    var user: String?
+    var hasPass: Bool?
+    var hasKey: Bool?
+    var hostKey: String?
+    var uses: [ProxyUseDTO]?
+    /// 服务端 `savedProxyJSON.check`（上次连通性检测结果）。
+    var test: ProxyTestResultDTO?
+
+    var isSSH: Bool {
+        url.lowercased().hasPrefix("ssh://")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, url, user, hasPass, hasKey, hostKey, uses
+        case test = "check"
+    }
+}
+
+struct ProxyUseDTO: Codable, Sendable, Hashable {
+    var whereUsed: String?
+    var provider: String?
+    var account: String?
+
+    var displayLabel: String? {
+        if let whereUsed, !whereUsed.isEmpty {
+            switch whereUsed {
+            case "global": return String(localized: "全局代理")
+            case "plugins": return String(localized: "插件下载")
+            case "updates": return String(localized: "更新检查")
+            default: return whereUsed
+            }
+        }
+        if let provider, !provider.isEmpty {
+            if let account, !account.isEmpty {
+                return "\(provider) (\(account))"
+            }
+            return provider
+        }
+        return account?.isEmpty == false ? account : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case whereUsed = "where"
+        case provider, account
+    }
+}
+
+struct ProxyTestResultDTO: Codable, Sendable, Hashable {
+    var ok: Bool
+    var ms: Int64?
+    var ip: String?
+    var loc: String?
+    var error: String?
+    var why: String?
+    var addr: String?
+    var was: String?
+    var now: String?
+    var at: Int64?
+}
+
+/// `GET /api/update`：服务器 magpie 的更新状态与频道信息（对齐 upstream `updateJSON`）。
+struct UpdateStatusDTO: Codable, Sendable, Hashable {
+    var state: String?
+    var current: String?
+    var latest: String?
+    var channel: String?
+    var newest: String?
+    var ahead: Bool?
+    var run: Int64?
+    var stuck: String?
+    var retry: Bool?
+    var error: String?
+    var notes: String?
+    var url: String?
+    var image: String?
+    var done: Int64?
+    var total: Int64?
+
+    var hasUpdate: Bool {
+        state == "available" || state == "found" || state == "ready" || state == "downloading"
     }
 }
 
@@ -215,6 +382,7 @@ struct BackupExportResultDTO: Codable, Sendable {
     var agents: Int?
     var library: Bool?
     var signIns: Int?
+    var usage: Int?
 }
 
 /// Claude Code 提示词缓存的一个 knob（cache_ttl / subagent_cache_ttl）。
