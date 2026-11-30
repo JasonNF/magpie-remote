@@ -841,6 +841,9 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(win.period, 18000)
         XCTAssertEqual(win.periodLabel, "5h")
         XCTAssertEqual(win.startsAt, "2026-11-28T00:00:00Z")
+        // WorkBuddy 的月度窗口差一秒不到 30 天，标签应是 30d 而不是 43199m
+        XCTAssertEqual(QuotaItemDTO.QuotaWindowDTO(name: "Credits", period: 2_591_999).periodLabel, "30d")
+        XCTAssertEqual(QuotaItemDTO.QuotaWindowDTO(name: "odd", period: 5400).periodLabel, "90m")
 
         // Gateway: /api/agents-off
         let agentsOffJSON = """

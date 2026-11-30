@@ -221,12 +221,17 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         }
 
         /// 周期的短标签，如「5h」「7d」。
+        /// 服务端的周期可能差一秒不到整数（WorkBuddy 的 30 天是 2591999 秒），按 1% 容差归到整单位。
         var periodLabel: String? {
             guard let period, period > 0 else { return nil }
-            if period % 86400 == 0 { return "\(period / 86400)d" }
-            if period % 3600 == 0 { return "\(period / 3600)h" }
-            if period >= 60 { return "\(period / 60)m" }
-            return "\(period)s"
+            let seconds = Double(period)
+            for (unit, suffix) in [(86400.0, "d"), (3600.0, "h"), (60.0, "m")] {
+                let count = (seconds / unit).rounded()
+                if count >= 1, abs(seconds - count * unit) <= unit * 0.01 {
+                    return "\(Int(count))\(suffix)"
+                }
+            }
+            return period >= 60 ? "\(period / 60)m" : "\(period)s"
         }
 
         // MARK: 百分比
