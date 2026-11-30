@@ -298,7 +298,6 @@ struct UsageView: View {
                         }
                     }
                 }
-                .scrollClipDisabled()
 
                 Spacer(minLength: 4)
 
