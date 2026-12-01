@@ -7,6 +7,7 @@ import UIKit
 struct UsageView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @AppStorage("magpie_mask_accounts") private var maskAccounts = false
 
     @State private var viewModel = UsageViewModel()
@@ -17,6 +18,8 @@ struct UsageView: View {
     @State private var showingClearConfirm = false
     @State private var exportPath: String?
     @State private var actionError: String?
+    @State private var pendingCardAction: (quota: QuotaItemDTO, action: QuotaItemDTO.QuotaActionDTO)?
+    @State private var cardActionMessage: String?
 
     // 各种折叠状态
     @State private var isAgentsExpanded = true
@@ -61,10 +64,11 @@ struct UsageView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .padding(.bottom, 24)
+                .padding(.bottom, 28)
+                .magpieReadableContent()
             }
             .magpiePageBackground()
-            .navigationTitle(String(localized: "Usage"))
+            .navigationTitle(String(localized: "用量"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -78,19 +82,9 @@ struct UsageView: View {
                             Image(systemName: maskAccounts ? "eye.slash.fill" : "eye")
                                 .font(.system(size: 12, weight: .semibold))
                             Text(maskAccounts ? String(localized: "已打码") : String(localized: "隐藏账号"))
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 12, weight: .semibold))
                         }
-                        .foregroundStyle(maskAccounts ? MagpieTheme.accent : MagpieTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(maskAccounts ? MagpieTheme.accent.opacity(0.14) : MagpieTheme.card)
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(maskAccounts ? MagpieTheme.accent.opacity(0.3) : MagpieTheme.borderSubtle, lineWidth: 0.8)
-                        )
+                        .foregroundStyle(maskAccounts ? MagpieTheme.accent : MagpieTheme.textPrimary)
                     }
                     .accessibilityLabel(String(localized: "截图脱敏模式"))
                 }
@@ -142,6 +136,39 @@ struct UsageView: View {
                 Button(String(localized: "取消"), role: .cancel) {}
             } message: {
                 Text(String(localized: "此前的调用将不再计入用量页与图表；账本文件仍保留在服务器上，Key 的预算仍按它们计数。"))
+            }
+            .confirmationDialog(
+                pendingCardAction?.action.label ?? "",
+                isPresented: Binding(
+                    get: { pendingCardAction != nil },
+                    set: { if !$0 { pendingCardAction = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let pending = pendingCardAction {
+                    Button(pending.action.label) {
+                        let q = pending.quota
+                        let a = pending.action
+                        pendingCardAction = nil
+                        triggerCardAction(quota: q, action: a)
+                    }
+                }
+                Button(String(localized: "取消"), role: .cancel) { pendingCardAction = nil }
+            } message: {
+                if let confirm = pendingCardAction?.action.confirm {
+                    Text(confirm)
+                }
+            }
+            .alert(
+                String(localized: "操作完成"),
+                isPresented: Binding(
+                    get: { cardActionMessage != nil },
+                    set: { if !$0 { cardActionMessage = nil } }
+                )
+            ) {
+                Button(String(localized: "好"), role: .cancel) { cardActionMessage = nil }
+            } message: {
+                Text(cardActionMessage ?? "")
             }
             .alert(
                 String(localized: "已导出"),
@@ -201,7 +228,7 @@ struct UsageView: View {
                 }
             }
             .sheet(item: $selectedRequest) { row in
-                UsageRequestDetailSheet(row: row, isMasked: maskAccounts)
+                UsageRequestDetailSheet(row: row, isMasked: maskAccounts, currency: app.currency)
             }
         }
     }
@@ -278,58 +305,59 @@ struct UsageView: View {
                     .fill(MagpieTheme.pill)
             )
 
-            // 行 2: 时间周期选择胶囊 + 预估费用微徽标与单点刷新
-            HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(periods, id: \.0) { item in
-                            Button {
-                                viewModel.period = item.0
-                                MagpieHaptics.light()
-                            } label: {
-                                Text(item.1)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4.5)
-                                    .background(viewModel.period == item.0 ? MagpieTheme.accent : MagpieTheme.pill, in: Capsule())
-                                    .foregroundStyle(viewModel.period == item.0 ? .white : MagpieTheme.textSecondary)
+            // 行 2: 时间周期选择胶囊（仅总览与请求按时间窗联动，会话与上下文显示各自统计范围与刷新）
+            if viewModel.tab == .overview || viewModel.tab == .requests {
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(periods, id: \.0) { item in
+                                Button {
+                                    viewModel.period = item.0
+                                    MagpieHaptics.light()
+                                } label: {
+                                    Text(item.1)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4.5)
+                                        .background(viewModel.period == item.0 ? MagpieTheme.accent : MagpieTheme.pill, in: Capsule())
+                                        .foregroundStyle(viewModel.period == item.0 ? .white : MagpieTheme.textSecondary)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-                }
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-                // 预估费用微徽标与刷新按钮
-                HStack(spacing: 4) {
-                    if let usage = viewModel.usage {
-                        HStack(spacing: 2) {
-                            Text("≈")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(MagpieTheme.green)
-                            Text(usage.formattedCost)
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
-                                .foregroundStyle(MagpieTheme.green)
+                    HStack(spacing: 4) {
+                        if viewModel.tab == .overview, let usage = viewModel.usage {
+                            HStack(spacing: 2) {
+                                Text("≈")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(MagpieTheme.green)
+                                Text(usage.formattedCost(in: app.currency))
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    .foregroundStyle(MagpieTheme.green)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3.5)
+                            .background(MagpieTheme.greenSoft, in: Capsule())
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3.5)
-                        .background(MagpieTheme.greenSoft, in: Capsule())
-                    }
 
-                    Button {
-                        if let client = app.client {
-                            Task { await viewModel.reloadForTab(client: client) }
+                        Button {
+                            if let client = app.client {
+                                Task { await viewModel.reloadForTab(client: client) }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(MagpieTheme.textMuted)
+                                .padding(5)
+                                .background(MagpieTheme.pill, in: Circle())
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(MagpieTheme.textMuted)
-                            .padding(5)
-                            .background(MagpieTheme.pill, in: Circle())
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isLoading || viewModel.isLedgerLoading)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(viewModel.isLoading)
                 }
             }
         }
@@ -357,15 +385,17 @@ struct UsageView: View {
                     icon: "terminal.fill",
                     tint: MagpieTheme.accent,
                     groups: groups,
+                    masksPrimaryName: false,
                     isExpanded: $isAgentsExpanded
                 )
             }
             if let groups = usage.models, !groups.isEmpty {
                 groupCard(
-                    String(localized: "Models"),
+                    String(localized: "模型"),
                     icon: "cpu.fill",
                     tint: MagpieTheme.purple,
                     groups: groups,
+                    masksPrimaryName: false,
                     isExpanded: $isModelsExpanded
                 )
             }
@@ -375,15 +405,17 @@ struct UsageView: View {
                     icon: "person.crop.circle.fill",
                     tint: MagpieTheme.cyan,
                     groups: groups,
+                    masksPrimaryName: true,
                     isExpanded: $isAccountsExpanded
                 )
             }
             if let groups = usage.callerKeys, !groups.isEmpty {
                 groupCard(
-                    String(localized: "Gateway Keys"),
+                    String(localized: "网关密钥"),
                     icon: "key.fill",
                     tint: MagpieTheme.amber,
                     groups: groups,
+                    masksPrimaryName: true,
                     isExpanded: $isKeysExpanded
                 )
             }
@@ -475,12 +507,33 @@ struct UsageView: View {
     private func quotaSubtitle(_ quota: QuotaItemDTO) -> String {
         var parts = [quota.provider]
         if let user = quota.user, !user.isEmpty {
-            parts.append(RoutingFormat.maskString(user, isMasked: maskAccounts))
+            parts.append(MagpiePrivacyMask.maskAccount(user, isMasked: maskAccounts))
         }
         if let plan = quota.plan, !plan.isEmpty {
             parts.append(plan)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func triggerCardAction(quota: QuotaItemDTO, action: QuotaItemDTO.QuotaActionDTO) {
+        guard let client = app.client else { return }
+        Task {
+            if let res = await viewModel.runPluginAction(
+                client: client,
+                provider: quota.provider,
+                user: quota.user ?? "",
+                id: action.id
+            ) {
+                if let urlStr = res.url, let url = URL(string: urlStr), url.scheme?.lowercased() == "https" {
+                    openURL(url)
+                }
+                if let msg = res.message, !msg.isEmpty {
+                    cardActionMessage = msg
+                } else if res.url == nil {
+                    cardActionMessage = String(localized: "已完成")
+                }
+            }
+        }
     }
 
     private func quotaCard(_ quota: QuotaItemDTO) -> some View {
@@ -489,7 +542,7 @@ struct UsageView: View {
                 MagpieIconView(icon: quota.icon ?? quota.provider, name: quota.name, size: 24, cornerRadius: 6)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(RoutingFormat.maskString(quota.name, isMasked: maskAccounts))
+                    Text(MagpiePrivacyMask.maskCompositeSubline(quota.name, isMasked: maskAccounts))
                         .font(.system(size: 12.5, weight: .bold))
                         .foregroundStyle(MagpieTheme.textPrimary)
                         .lineLimit(1)
@@ -555,7 +608,7 @@ struct UsageView: View {
                     .font(.system(size: 9.5))
                     .foregroundStyle(MagpieTheme.red)
                     .lineLimit(3)
-            } else if quota.hasNoData {
+            } else if quota.hasNoData, (quota.readError ?? "").isEmpty {
                 Text(String(localized: "暂未读到额度，点右上角刷新"))
                     .font(.system(size: 9.5))
                     .foregroundStyle(MagpieTheme.textMuted)
@@ -572,11 +625,33 @@ struct UsageView: View {
                     }
                 }
             }
+
+            if let actions = quota.actions, !actions.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(actions) { action in
+                        Button {
+                            if let confirm = action.confirm, !confirm.isEmpty {
+                                pendingCardAction = (quota, action)
+                            } else {
+                                triggerCardAction(quota: quota, action: action)
+                            }
+                        } label: {
+                            Text(action.label)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(MagpieTheme.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(MagpieTheme.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MagpieTheme.card)
         .magpieLiquidSurface(cornerRadius: 14)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(MagpieTheme.borderSubtle, lineWidth: 0.8)
@@ -586,14 +661,16 @@ struct UsageView: View {
     private func quotaWindowRow(_ win: QuotaItemDTO.QuotaWindowDTO, showsExpiry: Bool = true) -> some View {
         let tint = win.percentUsed > 80 ? MagpieTheme.amber : MagpieTheme.accent
         let expiring = showsExpiry ? win.expiringSoon : nil
+        // 窗口名按上游规则本地化；名字已含周期（如 5 小时额度）时不再重复周期标签
+        let formatted = MagpieQuotaFormat.localizedWindow(name: win.displayName, periodLabel: win.periodLabel)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(win.displayName)
+                Text(formatted.title)
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(MagpieTheme.textSecondary)
                     .lineLimit(1)
-                if let periodLabel = win.periodLabel {
-                    Text(periodLabel)
+                if let badge = formatted.badge {
+                    Text(badge)
                         .font(.system(size: 8, weight: .semibold, design: .monospaced))
                         .foregroundStyle(MagpieTheme.textMuted)
                         .padding(.horizontal, 4)
@@ -677,9 +754,9 @@ struct UsageView: View {
                 )
                 MetricCard(
                     title: String(localized: "预估费用"),
-                    value: usage.formattedCost,
+                    value: usage.formattedCost(in: app.currency),
                     sub: usage.unpriced == nil ? nil : String(localized: "\(usage.unpriced!) 未定价调用"),
-                    icon: "dollarsign.circle.fill",
+                    icon: app.currency.circleFillIcon,
                     color: MagpieTheme.green
                 )
             }
@@ -711,6 +788,7 @@ struct UsageView: View {
         icon: String,
         tint: Color,
         groups: [UsageGroupDTO],
+        masksPrimaryName: Bool = false,
         isExpanded: Binding<Bool>
     ) -> some View {
         let sorted = sortedGroups(groups)
@@ -780,12 +858,16 @@ struct UsageView: View {
                                 MagpieIconView(icon: group.icon ?? group.provider, name: group.displayName, size: 28, cornerRadius: 7)
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(RoutingFormat.maskString(group.displayName, isMasked: maskAccounts))
+                                    Text(
+                                        masksPrimaryName
+                                            ? MagpiePrivacyMask.maskAccount(group.displayName, isMasked: maskAccounts)
+                                            : MagpiePrivacyMask.maskCompositeSubline(group.displayName, isMasked: maskAccounts)
+                                    )
                                         .font(.system(size: 13, weight: .medium, design: .monospaced))
                                         .foregroundStyle(MagpieTheme.textPrimary)
                                         .lineLimit(1)
                                     if let sub = group.sub, !sub.isEmpty {
-                                        Text(RoutingFormat.maskString(sub, isMasked: maskAccounts))
+                                        Text(MagpiePrivacyMask.maskCompositeSubline(sub, isMasked: maskAccounts))
                                             .font(.caption2)
                                             .foregroundStyle(MagpieTheme.textMuted)
                                             .lineLimit(1)
@@ -799,7 +881,7 @@ struct UsageView: View {
                                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                         .foregroundStyle(MagpieTheme.textPrimary)
                                     HStack(spacing: 4) {
-                                        Text("\(group.calls ?? 0) 次 · \(group.formattedCost)")
+                                        Text("\(group.calls ?? 0) 次 · \(group.formattedCost(in: app.currency))")
                                         if let tps = group.effectiveTPS, tps > 0 {
                                             Text(String(format: "· %.0f tok/s", tps))
                                                 .foregroundStyle(MagpieTheme.cyan)
@@ -1020,7 +1102,7 @@ struct UsageView: View {
                                 .foregroundStyle(MagpieTheme.textPrimary)
                                 .lineLimit(1)
                             HStack(spacing: 5) {
-                                Text(RoutingFormat.maskString(item.displayProvider, isMasked: maskAccounts))
+                                Text(MagpiePrivacyMask.maskCompositeSubline(item.displayProvider, isMasked: maskAccounts))
                                 if let tries = item.tries, tries > 0 {
                                     Text("· \(tries) 次")
                                 }
@@ -1045,7 +1127,7 @@ struct UsageView: View {
                                     .foregroundStyle(MagpieTheme.cyan)
                             }
                             if let ttft = item.ttftMs, ttft > 0 {
-                                Text("TTFT \(ttft)ms")
+                                Text("TTFT \(RoutingFormat.latency(Int64(ttft)))")
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(MagpieTheme.textMuted)
                             }
@@ -1089,13 +1171,13 @@ struct UsageView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .background(MagpieTheme.card)
                 .magpieLiquidSurface(cornerRadius: 12)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 // 请求数与成功率 (附带可点击过滤按钮)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text(String(localized: "Requests"))
+                        Text(String(localized: "请求"))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(MagpieTheme.textMuted)
                         Spacer()
@@ -1152,8 +1234,8 @@ struct UsageView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .background(MagpieTheme.card)
                 .magpieLiquidSurface(cornerRadius: 12)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             // 第二排：预估费用与缓存命中率
@@ -1163,7 +1245,7 @@ struct UsageView: View {
                     Text(String(localized: "预估花费"))
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(MagpieTheme.textMuted)
-                    Text(cost != nil ? String(format: "$%.2f", cost!) : "—")
+                    Text(app.currency.formatOptionalSummary(cost))
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                         .foregroundStyle(MagpieTheme.green)
                     Text(String(localized: "有效定价模型"))
@@ -1172,8 +1254,8 @@ struct UsageView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .background(MagpieTheme.card)
                 .magpieLiquidSurface(cornerRadius: 12)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 // 缓存命中率 (带进度槽)
                 VStack(alignment: .leading, spacing: 4) {
@@ -1197,8 +1279,8 @@ struct UsageView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .background(MagpieTheme.card)
                 .magpieLiquidSurface(cornerRadius: 12)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
     }
@@ -1274,7 +1356,7 @@ struct UsageView: View {
                     Menu {
                         Button(String(localized: "全部提供方")) { viewModel.ledgerProvider = ""; applyFilters() }
                         ForEach(viewModel.ledgerProviders) { provider in
-                            Button(RoutingFormat.maskString(provider.displayName, isMasked: maskAccounts)) {
+                            Button(MagpiePrivacyMask.maskCompositeSubline(provider.displayName, isMasked: maskAccounts)) {
                                 viewModel.ledgerProvider = provider.id
                                 applyFilters()
                             }
@@ -1362,7 +1444,7 @@ struct UsageView: View {
 
     private func filterMenuLabel(_ title: String, active: Bool) -> some View {
         HStack(spacing: 3) {
-            Text(RoutingFormat.maskString(title, isMasked: maskAccounts))
+            Text(MagpiePrivacyMask.maskCompositeSubline(title, isMasked: maskAccounts))
                 .lineLimit(1)
             Image(systemName: "chevron.down")
                 .font(.system(size: 8, weight: .bold))
@@ -1532,7 +1614,7 @@ struct UsageView: View {
         let tokens = cell.day?.tokens ?? 0
         let cost = cell.day?.cost
         return String(localized: "\(cell.date)\n\(calls) 请求 · \(UsageDTO.formatTokens(tokens)) tokens") +
-            (cost.map { String(format: " · $%.2f", $0) } ?? "")
+            (cost.map { " · \(app.currency.formatSummary($0))" } ?? "")
     }
 
     // MARK: - 账本请求列表 (Ledger List)
@@ -1589,8 +1671,8 @@ struct UsageView: View {
                         .foregroundStyle(MagpieTheme.accent)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(MagpieTheme.card)
                         .magpieLiquidSurface(cornerRadius: 12)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(viewModel.isLedgerLoading)
@@ -1630,7 +1712,12 @@ struct UsageView: View {
                     Spacer()
 
                     if let status = row.status {
-                        Text(row.isError ? "HTTP \(status)" : "200 OK")
+                        let badgeText: String = {
+                            if row.canceled == true { return String(localized: "已取消") }
+                            if status > 0 { return row.isError ? "HTTP \(status)" : "\(status) OK" }
+                            return row.isError ? String(localized: "连接中断") : String(localized: "已完成")
+                        }()
+                        Text(badgeText)
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -1647,12 +1734,12 @@ struct UsageView: View {
                     Text("·")
                         .font(.caption2)
                         .foregroundStyle(MagpieTheme.textMuted)
-                    Text(RoutingFormat.maskString(row.displayProvider, isMasked: maskAccounts))
+                    Text(MagpiePrivacyMask.maskCompositeSubline(row.displayProvider, isMasked: maskAccounts))
                         .font(.caption2)
                         .foregroundStyle(MagpieTheme.textMuted)
 
                     if let key = row.callerKeyLabel ?? row.callerKeyId, !key.isEmpty {
-                        Text("[\(RoutingFormat.maskString(key, isMasked: maskAccounts))]")
+                        Text("[\(MagpiePrivacyMask.maskAccount(key, isMasked: maskAccounts))]")
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(MagpieTheme.amber)
                     }
@@ -1660,7 +1747,7 @@ struct UsageView: View {
                     Spacer()
 
                     if let t = row.time {
-                        Text(formatTimeOnly(t))
+                        Text(MagpieDateFormat.ledgerTimestamp(t))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(MagpieTheme.textMuted)
                     }
@@ -1682,7 +1769,7 @@ struct UsageView: View {
                         HStack(spacing: 2) {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 8.5))
-                            Text("\(ttft)ms")
+                            Text(RoutingFormat.latency(ttft))
                                 .font(.system(size: 10, design: .monospaced))
                         }
                         .foregroundStyle(MagpieTheme.cyan)
@@ -1698,7 +1785,7 @@ struct UsageView: View {
 
                     Spacer()
 
-                    Text(row.formattedCost)
+                    Text(row.formattedCost(in: app.currency))
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(MagpieTheme.green)
 
@@ -1728,7 +1815,7 @@ struct UsageView: View {
                 kpiDivider
                 kpi(String(localized: "总 Tokens"), UsageDTO.formatTokens(viewModel.sessionTokenTotal), tint: MagpieTheme.purple)
                 kpiDivider
-                kpi(String(localized: "总费用"), String(format: "$%.2f", viewModel.sessionCostTotal), tint: MagpieTheme.green)
+                kpi(String(localized: "总费用"), app.currency.formatSummary(viewModel.sessionCostTotal), tint: MagpieTheme.green)
             }
             .magpieCard(padding: 12)
 
@@ -1770,7 +1857,7 @@ struct UsageView: View {
                 Spacer()
 
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(String(format: "$%.3f", session.cost ?? 0.0))
+                    Text(session.formattedCost(in: app.currency))
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(MagpieTheme.green)
                     Text("\(session.formattedTokens) tokens")
@@ -1828,7 +1915,7 @@ struct UsageView: View {
     private func tuneSection(_ tune: TuneStateDTO) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             MagpieSectionLabel(
-                title: "Tuned for you",
+                title: String(localized: "专属调优建议"),
                 detail: String(localized: "按最近 \(tune.days ?? 30) 天你自己的调用推算")
             )
 
@@ -1871,14 +1958,17 @@ struct UsageView: View {
     private func tuneAdviceRow(agent: String, item: TuneAdviceDTO) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(item.knob)
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        Image(systemName: item.icon)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MagpieTheme.accent)
+                        Text(item.title)
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(MagpieTheme.textPrimary)
-                        if let model = item.model, !model.isEmpty {
+                        if let model = item.effectiveModel, !model.isEmpty {
                             Text(model)
-                                .font(.caption2)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(MagpieTheme.pill, in: Capsule())
@@ -1886,9 +1976,15 @@ struct UsageView: View {
                         }
                     }
 
-                    if let why = item.why, !why.isEmpty {
-                        Text(why)
-                            .font(.caption)
+                    if let transition = item.valueTransitionText {
+                        Text(transition)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(MagpieTheme.accent)
+                    }
+
+                    if let note = (item.why?.isEmpty == false ? item.why : item.subtitle) {
+                        Text(note)
+                            .font(.caption2)
                             .foregroundStyle(MagpieTheme.textMuted)
                     }
                 }
@@ -1946,12 +2042,13 @@ struct UsageView: View {
     }
 
     private func contextCard(_ agent: UsageContextAgentDTO) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let agentName = MagpieQuotaFormat.displayAgentName(agent.agent)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                MagpieIconView(icon: agent.agent, name: agent.agent, size: 28, cornerRadius: 7)
+                MagpieIconView(icon: agent.agent, name: agentName, size: 28, cornerRadius: 7)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(agent.agent)
+                    Text(agentName)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(MagpieTheme.textPrimary)
                     Text(String(localized: "\(agent.requests ?? 0) 个请求 · \(agent.calls ?? 0) 次记录"))
@@ -1989,8 +2086,8 @@ struct UsageView: View {
             }
 
             if let tags = agent.tags, !tags.isEmpty {
-                Text(tags.map(\.key).joined(separator: " · "))
-                    .font(.system(size: 9.5))
+                Text(tags.map { MagpieQuotaFormat.localizedContextTag($0.key) }.joined(separator: " · "))
+                    .font(.system(size: 10))
                     .foregroundStyle(MagpieTheme.textMuted)
                     .lineLimit(1)
             }
@@ -2130,6 +2227,7 @@ private struct TokenDistributionChart: View {
 private struct UsageRequestDetailSheet: View {
     let row: UsageLedgerRowDTO
     var isMasked: Bool = false
+    var currency: MagpieCurrency = .usd
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -2147,7 +2245,12 @@ private struct UsageRequestDetailSheet: View {
                                 .lineLimit(1)
                             Spacer()
                             if let status = row.status {
-                                Text("HTTP \(status)")
+                                let detailStatus: String = {
+                                    if row.canceled == true { return String(localized: "已取消") }
+                                    if status > 0 { return "HTTP \(status)" }
+                                    return row.isError ? String(localized: "连接中断") : String(localized: "已完成")
+                                }()
+                                Text(detailStatus)
                                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(row.isError ? MagpieTheme.red : MagpieTheme.green)
                             }
@@ -2168,7 +2271,7 @@ private struct UsageRequestDetailSheet: View {
                             divider
                             metric(String(localized: "缓存"), UsageDTO.formatTokens((row.cacheRead ?? 0) + (row.cacheWrite ?? 0)))
                             divider
-                            metric(String(localized: "费用"), row.formattedCost)
+                            metric(String(localized: "费用"), row.formattedCost(in: currency))
                         }
                     }
                     .magpieCard()
@@ -2176,16 +2279,16 @@ private struct UsageRequestDetailSheet: View {
                     VStack(alignment: .leading, spacing: 9) {
                         MagpieSectionLabel(title: String(localized: "请求明细"))
                         info(String(localized: "Agent"), row.displayAgent)
-                        info(String(localized: "提供方"), RoutingFormat.maskString(row.displayProvider, isMasked: isMasked))
+                        info(String(localized: "提供方"), MagpiePrivacyMask.maskCompositeSubline(row.displayProvider, isMasked: isMasked))
                         info(String(localized: "模型"), row.model)
                         if let requested = row.requested, !requested.isEmpty, requested != row.model {
                             info(String(localized: "请求的模型"), requested)
                         }
                         info(String(localized: "会话 ID"), row.session)
-                        info(String(localized: "调用 Key"), RoutingFormat.maskString(row.callerKeyLabel ?? row.callerKeyId ?? "", isMasked: isMasked))
-                        info(String(localized: "耗时"), row.millis.map { "\($0)ms" })
-                        info(String(localized: "时间"), row.time)
-                        info(String(localized: "来源"), row.source)
+                        info(String(localized: "调用 Key"), MagpiePrivacyMask.maskAccount(row.callerKeyLabel ?? row.callerKeyId ?? "", isMasked: isMasked))
+                        info(String(localized: "耗时"), row.millis.map { RoutingFormat.latency($0) })
+                        info(String(localized: "时间"), MagpieDateFormat.fullLocalTimestamp(row.time))
+                        info(String(localized: "来源"), MagpieQuotaFormat.localizedLedgerSource(row.source))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .magpieCard()

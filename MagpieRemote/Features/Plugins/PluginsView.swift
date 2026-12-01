@@ -91,9 +91,11 @@ struct PluginsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
+                .padding(.bottom, 28)
+                .magpieReadableContent()
             }
             .magpiePageBackground()
-            .navigationTitle(String(localized: "Plugins"))
+            .navigationTitle(String(localized: "插件"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -418,7 +420,7 @@ struct PluginsView: View {
                 }
 
                 if plugin.hasEditableOptions {
-                    Button(String(localized: "Options")) {
+                    Button(String(localized: "选项")) {
                         openOptions(plugin)
                     }
                     .font(.caption2.weight(.semibold))
@@ -450,7 +452,7 @@ struct PluginsView: View {
                 }
 
                 if let tools = plugin.tools, !tools.isEmpty {
-                    Text("\(tools.count) tools")
+                    Text(String(localized: "\(tools.count) 个工具"))
                         .font(.system(size: 9.5))
                         .foregroundStyle(MagpieTheme.textMuted)
                 }
@@ -481,6 +483,36 @@ struct PluginsView: View {
                     .font(.caption2)
                     .foregroundStyle(MagpieTheme.red)
                     .lineLimit(2)
+            }
+
+            if plugin.hasUpdate,
+               let pkg = plugin.packageName,
+               let changes = viewModel.changesByPackage[pkg], !changes.isEmpty {
+                DisclosureGroup(String(localized: "更新内容（\(changes.count)）")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(changes.prefix(5)) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("v\(item.version)")
+                                        .font(.caption2.weight(.semibold).monospaced())
+                                        .foregroundStyle(MagpieTheme.textPrimary)
+                                    if let date = item.date, !date.isEmpty {
+                                        Text(date)
+                                            .font(.caption2)
+                                            .foregroundStyle(MagpieTheme.textMuted)
+                                    }
+                                }
+                                Text(item.text)
+                                    .font(.caption2)
+                                    .foregroundStyle(MagpieTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(MagpieTheme.textSecondary)
             }
         }
         .magpieLiquidCard(padding: 12, cornerRadius: 18)
@@ -655,7 +687,7 @@ struct PluginsView: View {
                             MagpieStatusChip(text: listing.kindLabel!, color: MagpieTheme.purple)
                         }
                         if listing.community == true {
-                            MagpieStatusChip(text: "COMMUNITY", color: MagpieTheme.accent)
+                            MagpieStatusChip(text: String(localized: "社区"), color: MagpieTheme.accent)
                         }
                     }
 

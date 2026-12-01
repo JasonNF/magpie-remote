@@ -17,13 +17,15 @@ struct AgentsView: View {
     @State private var showingAgentOrder = false
     @State private var showingServers = false
     @AppStorage("magpie_hide_unwired_agents") private var hideUnwired = false
+    @State private var navPath = NavigationPath()
+    @State private var didPushInitialAgent = false
 
     private var agents: [AgentDTO] { app.state?.agents ?? [] }
     private var visibleAgents: [AgentDTO] { hideUnwired ? agents.filter { $0.wired == true } : agents }
     private var profiles: [ProfileDTO] { app.state?.profiles ?? [] }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(spacing: 16) {
                     if let error = actionError {
@@ -106,7 +108,8 @@ struct AgentsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .padding(.bottom, 24)
+                .padding(.bottom, 28)
+                .magpieReadableContent()
             }
             .magpiePageBackground()
             .navigationTitle(String(localized: "Agents"))
@@ -115,6 +118,9 @@ struct AgentsView: View {
             .navigationDestination(for: AgentRoute.self) { route in
                 AgentDetailView(agentID: route.id)
                     .navigationTransition(.zoom(sourceID: route.id, in: zoomNamespace))
+            }
+            .navigationDestination(for: AgentModelsRoute.self) { route in
+                AgentModelsView(agentID: route.agentID)
             }
             .navigationDestination(for: PickerRoute.self) { route in
                 ModelPickerView(agentID: route.agentID, fieldKey: route.fieldKey)
@@ -126,6 +132,25 @@ struct AgentsView: View {
                 }
             }
             .task {
+                #if DEBUG || targetEnvironment(simulator)
+                if !didPushInitialAgent,
+                   let id = ProcessInfo.processInfo.environment["MAGPIE_DEV_AGENT_ID"],
+                   !id.isEmpty {
+                    didPushInitialAgent = true
+                    try? await Task.sleep(for: .milliseconds(450))
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        var path = NavigationPath()
+                        path.append(AgentRoute(id: id))
+                        if let pickerField = ProcessInfo.processInfo.environment["MAGPIE_DEV_PICKER_FIELD"],
+                           !pickerField.isEmpty {
+                            path.append(PickerRoute(agentID: id, fieldKey: pickerField))
+                        }
+                        navPath = path
+                    }
+                }
+                #endif
                 if viewModel.quotas.isEmpty, let client = app.client {
                     await viewModel.loadPanels(client: client)
                 }
@@ -265,14 +290,15 @@ struct AgentsView: View {
 
     // MARK: - 配额面板
     private var quotaPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let displayedQuotas = Array(viewModel.quotas.prefix(6))
+        return VStack(alignment: .leading, spacing: 8) {
             MagpieSectionLabel(
                 title: String(localized: "服务商配额"),
-                detail: "\(viewModel.quotas.count)"
+                detail: "\(displayedQuotas.count)"
             )
 
             VStack(spacing: 0) {
-                ForEach(Array(viewModel.quotas.prefix(3).enumerated()), id: \.offset) { item in
+                ForEach(Array(displayedQuotas.enumerated()), id: \.offset) { item in
                     let index = item.offset
                     let quota = item.element
                     HStack(spacing: 10) {
@@ -290,7 +316,11 @@ struct AgentsView: View {
                             }
 
                             if let window = quota.creditSummaryWindow ?? quota.windows?.first {
-                                HStack(spacing: 5) {
+                                let winTitle = MagpieQuotaFormat.localizedWindow(name: window.displayName, periodLabel: window.periodLabel).title
+                                HStack(spacing: 6) {
+                                    Text(winTitle)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(MagpieTheme.textMuted)
                                     ProgressView(value: window.percentUsed, total: 100)
                                         .tint(window.percentUsed > 80 ? MagpieTheme.red : MagpieTheme.accent)
                                     if window.isCreditCount, let left = window.leftAmount {
@@ -304,7 +334,7 @@ struct AgentsView: View {
                                     }
                                 }
                             } else {
-                                Text(quota.user.map { "\(quota.provider) · \($0)" } ?? quota.provider)
+                                Text(quota.user.map { "\(quota.provider) · \(MagpiePrivacyMask.maskAccount($0, isMasked: true))" } ?? quota.provider)
                                     .font(.caption2)
                                     .foregroundStyle(MagpieTheme.textMuted)
                             }
@@ -315,7 +345,7 @@ struct AgentsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
 
-                    if index < min(viewModel.quotas.count, 3) - 1 {
+                    if index < displayedQuotas.count - 1 {
                         Divider().background(MagpieTheme.borderSubtle).padding(.leading, 52)
                     }
                 }
@@ -407,7 +437,7 @@ struct AgentsView: View {
                             Text(UsageDTO.formatTokens(group.totalTokens))
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(MagpieTheme.textPrimary)
-                            Text(group.formattedCost)
+                            Text(group.formattedCost(in: app.currency))
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(MagpieTheme.green)
                         }
@@ -428,7 +458,7 @@ struct AgentsView: View {
     private var profilesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(String(localized: "PROFILES 方案快照"))
+                Text(String(localized: "方案快照"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(MagpieTheme.textMuted)
 
@@ -501,6 +531,7 @@ struct AgentsView: View {
                     .buttonStyle(.plain)
                 }
             }
+            .scrollClipDisabled()
         }
     }
 
@@ -511,8 +542,6 @@ struct AgentsView: View {
                     TextField(String(localized: "例如 Work / CodeReview"), text: $newProfileName)
                 } header: {
                     Text(String(localized: "快照名称"))
-                } footer: {
-                    Text(String(localized: "保存当前所有 Agent 的模型与接入配置，方便日后一键恢复切换。"))
                 }
             }
             .navigationTitle(String(localized: "保存当前快照"))
@@ -529,7 +558,7 @@ struct AgentsView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.height(220), .medium])
     }
 
     private var emptyState: some View {

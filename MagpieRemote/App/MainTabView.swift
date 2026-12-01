@@ -22,9 +22,9 @@ enum AppPage: String, Hashable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .agents: return String(localized: "Agents")
-        case .sessions: return String(localized: "Sessions")
-        case .library: return String(localized: "Library")
-        case .providers: return String(localized: "Providers")
+        case .sessions: return String(localized: "会话")
+        case .library: return String(localized: "知识库")
+        case .providers: return String(localized: "模型")
         case .routing: return String(localized: "路由")
         case .groups: return String(localized: "路由组")
         case .gateway: return String(localized: "网关")
@@ -225,7 +225,7 @@ struct MainTabView: View {
 
     /// DEBUG 联调：`MAGPIE_DEV_TAB=providers` 等直接打开某页用于截图核对。
     private static var initialPage: AppPage {
-        #if DEBUG
+        #if DEBUG || targetEnvironment(simulator)
         if let raw = ProcessInfo.processInfo.environment["MAGPIE_DEV_TAB"],
            let page = AppPage(rawValue: raw),
            page != .more {
@@ -248,7 +248,7 @@ struct MainTabView: View {
             if usesPhoneNavigation {
                 compactTabs
             } else {
-                regularTabs
+                MainRegularTabs(regularSelection: $regularSelection)
             }
         }
         .sheet(item: $activePresentedPage) { page in
@@ -263,7 +263,7 @@ struct MainTabView: View {
             TabBarCustomizationSheet()
         }
         .onAppear {
-            #if DEBUG
+            #if DEBUG || targetEnvironment(simulator)
             if ProcessInfo.processInfo.environment["MAGPIE_DEV_TAB"] == "more" {
                 compactSelection = tabStore.pinnedTabs.first ?? .agents
                 isMoreBubblePresented = true
@@ -405,88 +405,94 @@ struct MainTabView: View {
             }
         }
     }
+}
 
-    // MARK: - iPad / 大屏
-    private var regularTabs: some View {
+// MARK: - iPad / 大屏
+/// 独立成视图，不把整棵标签树的值类型内联进 `MainTabView.body`：
+/// 视图值体积过大会在真机 1MB 主线程栈上溢出，测试对各页面 Body 设了 8,300 B 的上限。
+private struct MainRegularTabs: View {
+    @Binding var regularSelection: AppPage
+
+    var body: some View {
         TabView(selection: $regularSelection) {
-            TabSection("Work") {
+            TabSection(String(localized: "工作台")) {
                 Tab(value: AppPage.agents) {
                     AgentsView()
                 } label: {
-                    Label("Agents", systemImage: "terminal")
+                    Label(String(localized: "Agents"), systemImage: "terminal")
                 }
 
                 Tab(value: AppPage.sessions) {
                     SessionsView()
                 } label: {
-                    Label("Sessions", systemImage: "bubble.left.and.bubble.right")
+                    Label(String(localized: "会话"), systemImage: "bubble.left.and.bubble.right")
                 }
 
                 Tab(value: AppPage.library) {
                     LibraryView()
                 } label: {
-                    Label("Library", systemImage: "books.vertical")
+                    Label(String(localized: "知识库"), systemImage: "books.vertical")
                 }
             }
 
-            TabSection("Models") {
+            TabSection(String(localized: "模型与路由")) {
                 Tab(value: AppPage.providers) {
                     ProvidersView()
                 } label: {
-                    Label("Providers", systemImage: "key.radiowaves.forward")
+                    Label(String(localized: "模型"), systemImage: "key.radiowaves.forward")
                 }
 
                 Tab(value: AppPage.routing) {
                     RoutingView()
                 } label: {
-                    Label("Routing", systemImage: "arrow.triangle.branch")
+                    Label(String(localized: "路由"), systemImage: "arrow.triangle.branch")
                 }
 
                 Tab(value: AppPage.groups) {
                     GroupsView()
                 } label: {
-                    Label("Routing groups", systemImage: "square.3.layers.3d")
+                    Label(String(localized: "路由组"), systemImage: "square.3.layers.3d")
                 }
 
                 Tab(value: AppPage.gateway) {
                     GatewayView()
                 } label: {
-                    Label("Gateway", systemImage: "server.rack")
+                    Label(String(localized: "网关"), systemImage: "server.rack")
                 }
             }
 
-            TabSection("Insights") {
+            TabSection(String(localized: "洞察与安全")) {
                 Tab(value: AppPage.usage) {
                     UsageView()
                 } label: {
-                    Label("Usage", systemImage: "chart.bar.xaxis")
+                    Label(String(localized: "用量"), systemImage: "chart.bar.xaxis")
                 }
 
                 Tab(value: AppPage.masking) {
                     MaskingView()
                 } label: {
-                    Label("Masking", systemImage: "shield.lefthalf.filled")
+                    Label(String(localized: "脱敏"), systemImage: "shield.lefthalf.filled")
                 }
             }
 
-            TabSection("Extend") {
+            TabSection(String(localized: "扩展")) {
                 Tab(value: AppPage.plugins) {
                     PluginsView()
                 } label: {
-                    Label("Plugins", systemImage: "puzzlepiece.extension")
+                    Label(String(localized: "插件"), systemImage: "puzzlepiece.extension")
                 }
             }
 
             Tab(value: AppPage.settings) {
                 SettingsView()
             } label: {
-                Label("Settings", systemImage: "gearshape")
+                Label(String(localized: "设置"), systemImage: "gearshape")
             }
 
             Tab(value: AppPage.about) {
                 AboutView()
             } label: {
-                Label("About", systemImage: "info.circle")
+                Label(String(localized: "关于"), systemImage: "info.circle")
             }
         }
         .tabViewStyle(.sidebarAdaptable)

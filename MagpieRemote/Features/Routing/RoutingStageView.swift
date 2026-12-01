@@ -162,7 +162,7 @@ struct RoutingStageCard: View {
                 : String(localized: "这次请求没有可用的账号或 Key。")
         }
         if route.group == nil, accounts.count == 1 {
-            return String(localized: "这里只开了一个账号或 Key，路由没有可选的。在供应商的编辑页再开一个，路由方式就在下面的「多账号 / 多 Key」里设置。")
+            return String(localized: "当前仅启用 1 个账号或密钥；在提供商详情中添加更多密钥后即可自动分流与故障转移。")
         }
         return RoutingStagePalette.strategyDescription(strategyRaw)
     }
@@ -720,7 +720,10 @@ private struct RoutingStageAccountRow: View {
     let accent: Color
 
     private var displayName: String {
-        RoutingFormat.maskString(account.who ?? account.name ?? account.id, isMasked: masked)
+        if let who = account.who, !who.isEmpty {
+            return MagpiePrivacyMask.maskAccount(who, isMasked: masked)
+        }
+        return MagpiePrivacyMask.maskCompositeSubline(account.name ?? account.id, isMasked: masked)
     }
 
     private var statusText: String {

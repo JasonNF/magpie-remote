@@ -25,9 +25,12 @@ struct UsageDTO: Codable, Sendable {
         (input ?? 0) + (output ?? 0) + (cache_read ?? 0)
     }
 
+    func formattedCost(in currency: MagpieCurrency) -> String {
+        currency.formatSummary(cost)
+    }
+
     var formattedCost: String {
-        guard let cost else { return "$0.00" }
-        return String(format: "$%.2f", cost)
+        formattedCost(in: .usd)
     }
 
     var formattedCalls: String {
@@ -60,6 +63,12 @@ struct UsageExportResultDTO: Codable, Sendable {
     var rows: Int?
 }
 
+/// `POST /api/usage/plugin-action` 的返回。
+struct UsagePluginActionResponseDTO: Codable, Sendable {
+    var message: String?
+    var url: String?
+}
+
 /// 配额项详情（`GET /api/usage/quotas`）。
 ///
 /// 字段语义以 Mac 端 magpie 的插件约定为准：
@@ -78,12 +87,13 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
     var readAt: String?
     var readError: String?
     var windows: [QuotaWindowDTO]?
+    var actions: [QuotaActionDTO]?
 
     /// 同一 Provider 可能有多个账号，账号名必须参与标识，否则 ForEach 会收到重复 ID。
     var id: String { "\(provider)-\(name)-\(user ?? "")" }
 
     enum CodingKeys: String, CodingKey {
-        case provider, name, user, icon, plan, balance, error, readAt, readError, windows
+        case provider, name, user, icon, plan, balance, error, readAt, readError, windows, actions
     }
 
     init(
@@ -121,6 +131,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         error = QuotaDecoding.string(c, .error)
         readAt = QuotaDecoding.string(c, .readAt)
         readError = QuotaDecoding.string(c, .readError)
+        actions = try? c.decodeIfPresent([QuotaActionDTO].self, forKey: .actions)
         if let raw = try? c.decodeIfPresent([QuotaDecoding.Lossy<QuotaWindowDTO>].self, forKey: .windows) {
             windows = raw.compactMap(\.value)
         } else {
@@ -138,6 +149,12 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
     /// 没有任何可展示的额度数据（读取失败或尚未读到）。
     var hasNoData: Bool {
         (windows ?? []).isEmpty && (balance ?? "").isEmpty
+    }
+
+    struct QuotaActionDTO: Codable, Sendable, Identifiable, Hashable {
+        var id: String
+        var label: String
+        var confirm: String?
     }
 
     struct QuotaWindowDTO: Codable, Sendable, Identifiable, Hashable {
@@ -472,9 +489,12 @@ struct UsageGroupDTO: Codable, Sendable, Identifiable {
         return rawID ?? "—"
     }
 
+    func formattedCost(in currency: MagpieCurrency) -> String {
+        currency.formatDetail(cost)
+    }
+
     var formattedCost: String {
-        guard let cost else { return "—" }
-        return cost < 0.01 ? String(format: "$%.4f", cost) : String(format: "$%.2f", cost)
+        formattedCost(in: .usd)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -633,9 +653,12 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
 
     var displayProvider: String { providerName ?? provider ?? "—" }
 
+    func formattedCost(in currency: MagpieCurrency) -> String {
+        currency.formatDetail(cost)
+    }
+
     var formattedCost: String {
-        guard let cost else { return "—" }
-        return cost < 0.01 ? String(format: "$%.4f", cost) : String(format: "$%.2f", cost)
+        formattedCost(in: .usd)
     }
 
     enum CodingKeys: String, CodingKey {

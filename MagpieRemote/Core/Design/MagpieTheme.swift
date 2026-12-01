@@ -151,6 +151,8 @@ struct MagpiePulseDot: View {
     let color: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    /// 联调或截图时用 `MAGPIE_DISABLE_PULSE=1` 关掉呼吸光环。
+    private static let pulseDisabled = ProcessInfo.processInfo.environment["MAGPIE_DISABLE_PULSE"] == "1"
 
     var body: some View {
         ZStack {
@@ -159,7 +161,7 @@ struct MagpiePulseDot: View {
                 .fill(color)
                 .frame(width: 7, height: 7)
 
-            if !reduceMotion {
+            if !reduceMotion, !Self.pulseDisabled {
                 MagpiePulseRing(color: UIColor(color.opacity(0.55)), isActive: scenePhase == .active)
                     .frame(width: 14, height: 14)
                     .allowsHitTesting(false)

@@ -40,11 +40,11 @@ struct SessionsView: View {
     }
 
     private var totalTokens: Int {
-        filteredSessions.reduce(0) { $0 + ($1.input ?? 0) + ($1.output ?? 0) }
+        filteredSessions.reduce(0) { $0 + $1.totalTokens }
     }
 
     private var totalCost: Double {
-        filteredSessions.reduce(0) { $0 + ($1.cost ?? 0) }
+        filteredSessions.reduce(0) { $0 + $1.effectiveCost }
     }
 
     var body: some View {
@@ -82,7 +82,7 @@ struct SessionsView: View {
                             LazyVStack(spacing: 10) {
                                 ForEach(filteredSessions, id: \.listID) { session in
                                     NavigationLink(value: session) {
-                                        SessionCard(session: session)
+                                        SessionCard(session: session, currency: app.currency)
                                     }
                                     .buttonStyle(.plain)
                                     .matchedTransitionSource(id: session.listID, in: zoomNamespace)
@@ -93,7 +93,8 @@ struct SessionsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .padding(.bottom, 24)
+                .padding(.bottom, 28)
+                .magpieReadableContent()
             }
             .magpiePageBackground()
             .searchable(text: $searchText, prompt: String(localized: "搜索会话标题、对话内容或 Agent…"))
@@ -109,7 +110,7 @@ struct SessionsView: View {
                     await viewModel.searchSaid(client: client, query: q, agent: selectedAgent)
                 }
             }
-            .navigationTitle(String(localized: "Sessions"))
+            .navigationTitle(String(localized: "会话"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationDestination(for: SessionDTO.self) { session in
                 SessionDetailView(session: session)
@@ -164,9 +165,9 @@ struct SessionsView: View {
             divider
             sessionStat(String(localized: "Tokens"), UsageDTO.formatTokens(totalTokens), tint: MagpieTheme.purple)
             divider
-            sessionStat(String(localized: "费用"), String(format: "$%.2f", totalCost), tint: MagpieTheme.green)
+            sessionStat(String(localized: "费用"), app.currency.formatSummary(totalCost), tint: MagpieTheme.green)
             divider
-            sessionStat(String(localized: "Agents"), "\(agents.count)", tint: MagpieTheme.cyan)
+            sessionStat(String(localized: "智能体"), "\(agents.count)", tint: MagpieTheme.cyan)
         }
         .magpieLiquidCard(padding: 13, cornerRadius: 18)
     }
@@ -405,6 +406,7 @@ struct SessionsView: View {
 // MARK: - 原版风格 Session 卡片
 private struct SessionCard: View {
     let session: SessionDTO
+    var currency: MagpieCurrency = .usd
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -439,12 +441,18 @@ private struct SessionCard: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(MagpieTheme.textMuted)
 
-                HStack(spacing: 4) {
-                    Image(systemName: "dollarsign")
-                    Text(session.formattedCost)
+                Text(session.formattedCost(in: currency))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(MagpieTheme.green)
+
+                if session.subagentCount > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.2.wave.2")
+                        Text("\(session.subagentCount)")
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(MagpieTheme.cyan)
                 }
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(MagpieTheme.green)
 
                 Spacer()
 
@@ -468,6 +476,7 @@ private struct SessionDetailView: View {
     @State private var exportPath: String?
     @State private var carryResult: SessionCarryResultDTO?
     @State private var actionError: String?
+    @State private var isCopiedResume = false
 
     var body: some View {
         ScrollView {
@@ -478,7 +487,7 @@ private struct SessionDetailView: View {
                 // 对话流列表
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text(String(localized: "完整对话流 (Transcript)"))
+                        Text(String(localized: "完整对话流"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(MagpieTheme.textMuted)
                         if let turns = transcript?.turns, turns > 0 {
@@ -525,6 +534,8 @@ private struct SessionDetailView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .padding(.bottom, 28)
+            .magpieReadableContent()
         }
         .magpiePageBackground()
         .navigationTitle(String(localized: "会话详情"))
@@ -554,6 +565,15 @@ private struct SessionDetailView: View {
                         exportToServer(onlySaid: true)
                     } label: {
                         Label(String(localized: "导出纯对话到 Downloads"), systemImage: "doc.text")
+                    }
+
+                    if let resume = session.resume, !resume.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = resume
+                            MagpieHaptics.success()
+                        } label: {
+                            Label(String(localized: "复制恢复命令"), systemImage: "terminal")
+                        }
                     }
 
                     if let carry = session.carry, !carry.isEmpty {
@@ -695,6 +715,29 @@ private struct SessionDetailView: View {
                         .foregroundStyle(MagpieTheme.textMuted)
                 }
                 Spacer()
+                if let resume = session.resume, !resume.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = resume
+                        isCopiedResume = true
+                        MagpieHaptics.success()
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(1500))
+                            isCopiedResume = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isCopiedResume ? "checkmark" : "terminal")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(isCopiedResume ? String(localized: "已复制") : String(localized: "恢复命令"))
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(isCopiedResume ? MagpieTheme.greenSoft : MagpieTheme.accentSoft, in: Capsule())
+                        .foregroundStyle(isCopiedResume ? MagpieTheme.green : MagpieTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             Divider().background(MagpieTheme.borderSubtle)
@@ -702,7 +745,7 @@ private struct SessionDetailView: View {
             HStack {
                 metricCol(title: String(localized: "总消耗"), value: session.formattedTokens, color: MagpieTheme.accent)
                 Spacer()
-                metricCol(title: String(localized: "预估费用"), value: session.formattedCost, color: MagpieTheme.green)
+                metricCol(title: String(localized: "预估费用"), value: session.formattedCost(in: app.currency), color: MagpieTheme.green)
                 Spacer()
                 if let day = session.lastLocalDay {
                     metricCol(title: String(localized: "时间"), value: day, color: MagpieTheme.textMuted)
@@ -728,27 +771,25 @@ private struct SessionDetailView: View {
     private func messageBubble(_ part: TranscriptPartDTO) -> some View {
         if part.role == "user" {
             HStack {
-                Spacer(minLength: 40)
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(part.text)
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white)
-                        .padding(12)
-                        .background(MagpieTheme.accent)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
+                Spacer(minLength: 48)
+                TranscriptRichTextView(text: part.text, isUserBubble: true)
+                    .padding(13)
+                    .background(MagpieTheme.accent.opacity(0.94))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .frame(maxWidth: 680, alignment: .trailing)
             }
         } else if part.kind == "thinking" {
             DisclosureGroup {
                 Text(part.text)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(MagpieTheme.textSecondary)
+                    .textSelection(.enabled)
                     .padding(.top, 4)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain.head.profile")
                         .font(.caption)
-                    Text(String(localized: "思考过程 (Thinking)"))
+                    Text(String(localized: "思考过程"))
                         .font(.caption.weight(.medium))
                 }
                 .foregroundStyle(MagpieTheme.textMuted)
@@ -761,22 +802,24 @@ private struct SessionDetailView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "wrench.and.screwdriver.fill")
                         .font(.caption2)
-                    Text(part.name ?? String(localized: "Tool Call"))
+                    Text(part.name ?? String(localized: "工具调用"))
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                     Spacer()
-                    Text(part.kind)
+                    Text(part.kind == "tool_use" ? String(localized: "调用") : String(localized: "结果"))
                         .font(.system(size: 9, weight: .medium))
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(MagpieTheme.pill)
                         .clipShape(Capsule())
                 }
                 .foregroundStyle(MagpieTheme.accent)
 
-                Text(part.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(MagpieTheme.textPrimary)
-                    .lineLimit(8)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(part.text)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MagpieTheme.textPrimary)
+                        .lineLimit(8)
+                }
             }
             .padding(10)
             .background(MagpieTheme.cardSecondary)
@@ -788,7 +831,7 @@ private struct SessionDetailView: View {
         } else {
             // Assistant 文本气泡
             HStack {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         MagpieIconView(icon: session.agent, name: session.displayAgent, size: 16, cornerRadius: 4)
                         Text(session.displayAgent)
@@ -796,18 +839,17 @@ private struct SessionDetailView: View {
                             .foregroundStyle(MagpieTheme.textMuted)
                     }
 
-                    Text(part.text)
-                        .font(.system(size: 14))
-                        .foregroundStyle(MagpieTheme.textPrimary)
+                    TranscriptRichTextView(text: part.text, isUserBubble: false)
                 }
-                .padding(12)
+                .padding(13)
                 .background(MagpieTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .stroke(MagpieTheme.borderSubtle, lineWidth: 1)
                 )
-                Spacer(minLength: 40)
+                .frame(maxWidth: 720, alignment: .leading)
+                Spacer(minLength: 48)
             }
         }
     }
@@ -841,5 +883,136 @@ private struct SessionDetailView: View {
                 self.transcript = merged
             }
         }
+    }
+}
+
+// MARK: - 支持围栏代码块横向滚动的轻量消息渲染器
+
+struct TranscriptRichTextView: View {
+    struct Block: Identifiable, Equatable {
+        let id: Int
+        let isCode: Bool
+        let language: String
+        let content: String
+    }
+
+    let text: String
+    let isUserBubble: Bool
+
+    static func parseBlocks(_ raw: String) -> [Block] {
+        guard raw.contains("```") else {
+            return [Block(id: 0, isCode: false, language: "", content: raw)]
+        }
+        var blocks: [Block] = []
+        let lines = raw.components(separatedBy: "\n")
+        var inCode = false
+        var currentLang = ""
+        var buffer: [String] = []
+        var idx = 0
+
+        func flush(asCode: Bool, lang: String) {
+            let joined = buffer.joined(separator: "\n")
+            buffer.removeAll(keepingCapacity: true)
+            if asCode || !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                blocks.append(Block(id: idx, isCode: asCode, language: lang, content: joined))
+                idx += 1
+            }
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    flush(asCode: true, lang: currentLang)
+                    inCode = false
+                    currentLang = ""
+                } else {
+                    flush(asCode: false, lang: "")
+                    inCode = true
+                    currentLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                }
+            } else {
+                buffer.append(line)
+            }
+        }
+        if !buffer.isEmpty {
+            flush(asCode: inCode, lang: currentLang)
+        }
+        return blocks.isEmpty ? [Block(id: 0, isCode: false, language: "", content: raw)] : blocks
+    }
+
+    var body: some View {
+        let blocks = Self.parseBlocks(text)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                if block.isCode {
+                    TranscriptCodeFenceCard(
+                        language: block.language,
+                        code: block.content,
+                        isUserBubble: isUserBubble
+                    )
+                } else {
+                    Text(block.content)
+                        .font(.system(size: 14))
+                        .lineSpacing(2)
+                        .foregroundStyle(isUserBubble ? Color.white : MagpieTheme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+}
+
+private struct TranscriptCodeFenceCard: View {
+    let language: String
+    let code: String
+    let isUserBubble: Bool
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isUserBubble ? Color.white.opacity(0.75) : MagpieTheme.textMuted)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code
+                    copied = true
+                    MagpieHaptics.light()
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(1200))
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(copied ? String(localized: "已复制") : String(localized: "复制"))
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : MagpieTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(isUserBubble ? Color.black.opacity(0.24) : MagpieTheme.pill.opacity(0.75))
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(isUserBubble ? Color.white.opacity(0.95) : MagpieTheme.textPrimary)
+                    .textSelection(.enabled)
+                    .padding(10)
+            }
+        }
+        .background(isUserBubble ? Color.black.opacity(0.18) : MagpieTheme.cardSecondary)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isUserBubble ? Color.white.opacity(0.16) : MagpieTheme.borderSubtle, lineWidth: 0.8)
+        )
     }
 }

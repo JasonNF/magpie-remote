@@ -19,9 +19,7 @@ struct AgentDetailView: View {
                     // MARK: - Agent 头部概要卡片
                     headerCard(agent)
 
-                    NavigationLink {
-                        AgentModelsView(agentID: agentID)
-                    } label: {
+                    NavigationLink(value: AgentModelsRoute(agentID: agentID)) {
                         HStack(spacing: 12) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -36,14 +34,10 @@ struct AgentDetailView: View {
                                 Text(String(localized: "模型列表"))
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(MagpieTheme.textPrimary)
-                                Text(String(localized: "选择这个 Agent 能看到哪些模型、顺序与自带模型"))
-                                    .font(.caption2)
-                                    .foregroundStyle(MagpieTheme.textMuted)
-                                    .fixedSize(horizontal: false, vertical: true)
                                 if let mc = agent.models,
                                    let menu = mc.menu, menu > 0,
                                    let shown = mc.shown, shown > menu {
-                                    Text(String(localized: "当前显示 \(shown) 个模型，但该应用菜单最多仅显示前 \(menu) 个"))
+                                    Text(String(localized: "当前显示 \(shown) 个模型，菜单上限前 \(menu) 个"))
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(MagpieTheme.amber)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -74,41 +68,53 @@ struct AgentDetailView: View {
                         .magpieCard(padding: 12)
                     }
 
+                    AgentRuntimeSwitchesCard(
+                        agent: agent,
+                        actionVM: actionVM,
+                        onMessage: { actionMessage = $0 }
+                    )
+
                     // MARK: - 字段列表卡片
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(String(localized: "配置字段"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(MagpieTheme.textMuted)
+                    if !agent.fields.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(String(localized: "配置字段"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(MagpieTheme.textMuted)
 
-                        VStack(spacing: 0) {
-                            ForEach(Array(agent.fields.enumerated()), id: \.element.id) { index, field in
-                                NavigationLink(value: PickerRoute(agentID: agentID, fieldKey: field.key)) {
-                                    fieldRow(field)
-                                }
-                                .buttonStyle(.plain)
+                            VStack(spacing: 0) {
+                                ForEach(Array(agent.fields.enumerated()), id: \.element.id) { index, field in
+                                    AgentPluginSettingRow(
+                                        agentID: agentID,
+                                        field: field,
+                                        actionVM: actionVM,
+                                        onMessage: { actionMessage = $0 }
+                                    )
 
-                                if index < agent.fields.count - 1 {
-                                    Divider()
-                                        .background(MagpieTheme.borderSubtle)
+                                    if index < agent.fields.count - 1 {
+                                        Divider()
+                                            .background(MagpieTheme.borderSubtle)
+                                    }
                                 }
                             }
+                            .magpieCard(padding: 0)
                         }
-                        .magpieCard(padding: 0)
                     }
 
                     // MARK: - 高级设置（用户自己的字段）
                     if let own = agent.own, !own.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 10) {
                             Text(String(localized: "高级设置"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(MagpieTheme.textMuted)
 
                             VStack(spacing: 0) {
                                 ForEach(Array(own.enumerated()), id: \.element.id) { index, field in
-                                    NavigationLink(value: PickerRoute(agentID: agentID, fieldKey: field.key)) {
-                                        fieldRow(field)
-                                    }
-                                    .buttonStyle(.plain)
+                                    AgentPluginSettingRow(
+                                        agentID: agentID,
+                                        field: field,
+                                        actionVM: actionVM,
+                                        onMessage: { actionMessage = $0 }
+                                    )
 
                                     if index < own.count - 1 {
                                         Divider()
@@ -119,6 +125,9 @@ struct AgentDetailView: View {
                             .magpieCard(padding: 0)
                         }
                     }
+
+                    // MARK: - Agent 环境变量管理
+                    AgentEnvSectionView(agentID: agentID)
 
                     if agent.cliMissing == true {
                         HStack(spacing: 8) {
@@ -148,74 +157,83 @@ struct AgentDetailView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .padding(.bottom, 28)
+            .magpieReadableContent()
         }
         .magpiePageBackground()
         .navigationTitle(agent?.name ?? String(localized: "Agent"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await app.refresh() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel(String(localized: "刷新状态"))
+            }
+        }
     }
 
     // MARK: - 行操作
     private func actionGrid(_ agent: AgentDTO) -> some View {
         let canOpen = (agent.command?.isEmpty == false) || (agent.launch?.isEmpty == false)
-        return LazyVGrid(
-            columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-            spacing: 8
-        ) {
-            actionButton(
-                String(localized: "打开终端"),
-                icon: "terminal.fill",
-                tint: MagpieTheme.accent,
-                enabled: canOpen
+        let canCopy = canOpen || (agent.typed?.isEmpty == false) || !agent.id.isEmpty
+        return VStack(spacing: 8) {
+            LazyVGrid(
+                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                spacing: 8
             ) {
-                openAgent(agent)
-            }
-            actionButton(
-                String(localized: "复制命令"),
-                icon: "doc.on.doc.fill",
-                tint: MagpieTheme.cyan,
-                enabled: canOpen
-            ) {
-                copyCommand(agent)
-            }
-            actionButton(
-                String(localized: "重启"),
-                icon: "arrow.clockwise",
-                tint: MagpieTheme.amber
-            ) {
-                restartAgent(agent)
-            }
-            if agent.wired == true {
                 actionButton(
-                    String(localized: "断开离线副本"),
-                    icon: "wifi.slash",
-                    tint: MagpieTheme.red
+                    String(localized: "打开终端"),
+                    icon: "terminal.fill",
+                    tint: canOpen ? MagpieTheme.accent : MagpieTheme.textMuted,
+                    enabled: canOpen
                 ) {
-                    disconnectOffline(agent)
+                    openAgent(agent)
                 }
-            } else {
                 actionButton(
-                    String(localized: "接入 magpie"),
-                    icon: "bolt.fill",
-                    tint: MagpieTheme.green
+                    String(localized: "复制命令"),
+                    icon: "doc.on.doc.fill",
+                    tint: Color(hex: "0284c7"),
+                    enabled: canCopy
                 ) {
-                    agentAction(agent.id, action: "connect")
+                    copyCommand(agent)
+                }
+                actionButton(
+                    String(localized: "重启"),
+                    icon: "arrow.clockwise",
+                    tint: MagpieTheme.amber
+                ) {
+                    restartAgent(agent)
+                }
+                if agent.wired == true {
+                    actionButton(
+                        String(localized: "断开离线副本"),
+                        icon: "wifi.slash",
+                        tint: MagpieTheme.red
+                    ) {
+                        disconnectOffline(agent)
+                    }
+                } else {
+                    actionButton(
+                        String(localized: "接入 magpie"),
+                        icon: "bolt.fill",
+                        tint: MagpieTheme.green
+                    ) {
+                        agentAction(agent.id, action: "connect")
+                    }
                 }
             }
+
             if agent.drift?.field != nil {
                 actionButton(
-                    String(localized: "重新应用"),
+                    String(localized: "重新应用配置"),
                     icon: "arrow.counterclockwise",
                     tint: MagpieTheme.drift
                 ) {
                     agentAction(agent.id, action: "reapply")
                 }
-            }
-            actionButton(
-                String(localized: "刷新状态"),
-                icon: "arrow.triangle.2.circlepath",
-                tint: MagpieTheme.textSecondary
-            ) {
-                Task { await app.refresh() }
             }
         }
     }
@@ -247,7 +265,7 @@ struct AgentDetailView: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.42)
+        .opacity(enabled ? 1 : 0.72)
     }
 
     private func openAgent(_ agent: AgentDTO) {
@@ -262,13 +280,13 @@ struct AgentDetailView: View {
     }
 
     private func copyCommand(_ agent: AgentDTO) {
-        let command = agent.command ?? agent.launch ?? agent.typed
-        guard let command, !command.isEmpty else {
+        let command = agent.command ?? agent.launch ?? agent.typed ?? agent.id
+        guard !command.isEmpty else {
             actionMessage = String(localized: "没有可复制的启动命令。")
             return
         }
         UIPasteboard.general.string = command
-        actionMessage = String(localized: "启动命令已复制。")
+        actionMessage = String(localized: "启动命令已复制：\(command)")
         MagpieHaptics.success()
     }
 
