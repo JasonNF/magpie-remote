@@ -10,15 +10,30 @@ struct SessionsManageDTO: Codable, Sendable {
     var trashDir: String?
     var home: String?
     var recording: Bool?
+    var keepDays: Int?
+    var keepMB: Int?
     var recorded: Bool?
     var reads: SessionReadsDTO?
     var terminal: Bool?
+    /// 分页总数与是否仍有更多（默认 500 条起按需加载）。
+    var total: Int?
+    var more: Bool?
+    /// 会话自定义标签统计（upstream `labels.Count`）。
+    var labels: [SessionLabelCountDTO]?
+}
+
+struct SessionLabelCountDTO: Codable, Sendable, Identifiable, Hashable {
+    var name: String
+    var n: Int
+
+    var id: String { name }
 }
 
 struct SessionManageAgentDTO: Codable, Sendable, Hashable, Identifiable {
     var agent: String?
     var count: Int?
     var deletable: Bool?
+    var permanent: Bool?
     var name: String?
     var icon: String?
 
@@ -37,10 +52,15 @@ struct SessionManageItemDTO: Codable, Sendable, Hashable, Identifiable {
     var messages: Int?
     var files: Int?
     var deletable: Bool?
+    var permanent: Bool?
     var via: String?
+    var labels: [String]?
+
+    /// 跨 Agent 合并视图下的唯一选择键，避免不同 Agent 会话 ID 冲突。
+    var selectionKey: String { "\(agent ?? "")|\(id)" }
 
     enum CodingKeys: String, CodingKey {
-        case agent, id, cwd, title, start, last, size, messages, files, deletable, via
+        case agent, id, cwd, title, start, last, size, messages, files, deletable, permanent, via, labels
     }
 
     init(from decoder: Decoder) throws {
@@ -64,7 +84,9 @@ struct SessionManageItemDTO: Codable, Sendable, Hashable, Identifiable {
         self.messages = try? c.decodeIfPresent(Int.self, forKey: .messages)
         self.files = try? c.decodeIfPresent(Int.self, forKey: .files)
         self.deletable = try? c.decodeIfPresent(Bool.self, forKey: .deletable)
+        self.permanent = try? c.decodeIfPresent(Bool.self, forKey: .permanent)
         self.via = try? c.decodeIfPresent(String.self, forKey: .via)
+        self.labels = try? c.decodeIfPresent([String].self, forKey: .labels)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -137,4 +159,105 @@ struct SessionReadSourceDTO: Codable, Sendable, Hashable, Identifiable {
         case agent, name, icon, on
         case isNew = "new"
     }
+}
+
+/// `POST /api/sessions/relocate-claude` 请求体与结果（`sessions.ClaudeRelocation`）。
+struct ClaudeRelocationRequestDTO: Encodable, Sendable {
+    var from: String
+    var to: String
+    var wsl: String?
+    var token: String?
+}
+
+struct ClaudeRelocationResultDTO: Codable, Sendable, Hashable {
+    var from: String
+    var to: String
+    var wsl: String?
+    var sessions: Int
+    var files: Int
+    var bytes: Int64
+    var token: String
+    var backup: String?
+}
+
+/// `GET /api/sessions/stats` 响应体（按天/Agent 统计概览）。
+struct SessionsStatsResponseDTO: Codable, Sendable {
+    var days: [SessionStatsDayDTO]?
+    var agents: [String: String]?
+}
+
+struct SessionStatsDayDTO: Codable, Sendable, Hashable {
+    var date: String?
+    var sessions: Int?
+    var cost: Double?
+    var tokens: Int64?
+}
+
+/// `GET /api/sessions/search?agent=&q=` 按 Agent 检索会话全文结果。
+struct SessionManageSearchResponseDTO: Codable, Sendable {
+    var hits: [SessionManageSearchHitDTO]
+    var unread: Bool?
+    var partial: Bool?
+
+    init(hits: [SessionManageSearchHitDTO] = [], unread: Bool? = nil, partial: Bool? = nil) {
+        self.hits = hits
+        self.unread = unread
+        self.partial = partial
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hits = (try? c.decode([SessionManageSearchHitDTO].self, forKey: .hits)) ?? []
+        self.unread = try? c.decodeIfPresent(Bool.self, forKey: .unread)
+        self.partial = try? c.decodeIfPresent(Bool.self, forKey: .partial)
+    }
+
+    enum CodingKeys: String, CodingKey { case hits, unread, partial }
+}
+
+struct SessionManageSearchHitDTO: Codable, Sendable, Identifiable, Hashable {
+    var agent: String?
+    var id: String
+    var before: String?
+    var match: String?
+    var after: String?
+    var role: String?
+
+    var selectionKey: String { "\(agent ?? "")|\(id)" }
+}
+
+/// `POST /api/sessions/codex-provider` 迁移 Codex 会话归属提供方的结果。
+struct CodexProviderMigrateResultDTO: Codable, Sendable, Hashable {
+    var moved: [CodexProviderMoveDTO]
+    var refused: [CodexProviderRefusedDTO]
+
+    init(moved: [CodexProviderMoveDTO] = [], refused: [CodexProviderRefusedDTO] = []) {
+        self.moved = moved
+        self.refused = refused
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.moved = (try? c.decode([CodexProviderMoveDTO].self, forKey: .moved)) ?? []
+        self.refused = (try? c.decode([CodexProviderRefusedDTO].self, forKey: .refused)) ?? []
+    }
+
+    enum CodingKeys: String, CodingKey { case moved, refused }
+}
+
+struct CodexProviderMoveDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var from: String?
+    var to: String?
+    var files: [String]?
+    var backup: String?
+    var db: [String]?
+}
+
+struct CodexProviderRefusedDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var error: String
+    var active: Bool?
+    var stuck: Bool?
+    var from: String?
 }

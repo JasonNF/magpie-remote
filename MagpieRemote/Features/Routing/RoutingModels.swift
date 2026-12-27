@@ -29,6 +29,22 @@ struct GatewayTalliesDTO: Codable, Sendable, Equatable {
     var tokens: Int?
 }
 
+/// `GET /api/context/reply` 响应体（`gateway.PromptReply`）。
+struct PromptReplyDTO: Codable, Sendable, Hashable {
+    var id: Int64?
+    var from: String?
+    var cut: Bool?
+    var pieces: [PromptReplyPieceDTO]?
+}
+
+struct PromptReplyPieceDTO: Codable, Sendable, Identifiable, Hashable {
+    var kind: String?
+    var name: String?
+    var text: String?
+
+    var id: String { "\(kind ?? "")|\(name ?? "")|\(text?.prefix(24) ?? "")" }
+}
+
 /// `GET /api/gateway/trace` 实时长轮询响应
 struct GatewayTraceDTO: Decodable, Sendable {
     var routes: [GatewayRouteDTO]?
@@ -104,6 +120,43 @@ struct GatewayUsageItemDTO: Codable, Sendable, Hashable {
     }
 }
 
+/// `gateway.Prompt`：单次请求的上下文拆分（含 `upstream` 上游添加）。
+struct GatewayPromptDTO: Codable, Sendable, Hashable {
+    var window: Int?
+    var tokens: Int?
+    var counted: Bool?
+    var held: Bool?
+    var turns: Int?
+    var parts: [GatewayPromptPartDTO]?
+}
+
+struct GatewayPromptPartDTO: Codable, Sendable, Identifiable, Hashable {
+    var kind: String
+    var tokens: Int
+    var items: [GatewayPromptItemDTO]?
+
+    var id: String { kind }
+    var isUpstream: Bool { kind == "upstream" }
+
+    var localizedTitle: String {
+        switch kind {
+        case "system": return String(localized: "系统提示词")
+        case "tools": return String(localized: "工具")
+        case "skills": return String(localized: "技能")
+        case "history", "conversation": return String(localized: "会话内容")
+        case "upstream": return String(localized: "上游添加")
+        default: return kind
+        }
+    }
+}
+
+struct GatewayPromptItemDTO: Codable, Sendable, Hashable {
+    var name: String?
+    var tag: String?
+    var n: Int?
+    var tokens: Int?
+}
+
 /// 单次路由决策的完整实体（原版 routeJSON / gateway.Route）
 struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
     var id: Int64
@@ -134,8 +187,12 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
     var served: String?
     var firstReasoning: Int64?
     var reasoningHidden: Bool?
+    var archive: String?
     var tries: [GatewayTryDTO]?
     var usage: [GatewayUsageItemDTO]?
+    var prompt: GatewayPromptDTO?
+    /// `Effort` 为 `"disabled"` 但实际在 Responses 协议下请求了 Codex 的 Persistent 模式。
+    var persistent: Bool?
 
     /// 解码时解析一次的时间，供排序、分组与渲染复用，避免反复创建 ISO8601 formatter。
     private(set) var parsedDate: Date?
@@ -146,7 +203,7 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
         case callerKeyName, session, sessionTitle, parentSession
         case legacyCallerKeyName = "caller_key_name"
         case legacyParentSession = "parent_session"
-        case moved, served, firstReasoning, reasoningHidden, tries, usage
+        case moved, served, firstReasoning, reasoningHidden, archive, tries, usage, prompt, persistent
     }
 
     init(from decoder: Decoder) throws {
@@ -183,8 +240,11 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
         self.served = try? c.decodeIfPresent(String.self, forKey: .served)
         self.firstReasoning = try? c.decodeIfPresent(Int64.self, forKey: .firstReasoning)
         self.reasoningHidden = try? c.decodeIfPresent(Bool.self, forKey: .reasoningHidden)
+        self.archive = try? c.decodeIfPresent(String.self, forKey: .archive)
         self.tries = try? c.decodeIfPresent([GatewayTryDTO].self, forKey: .tries)
         self.usage = try? c.decodeIfPresent([GatewayUsageItemDTO].self, forKey: .usage)
+        self.prompt = try? c.decodeIfPresent(GatewayPromptDTO.self, forKey: .prompt)
+        self.persistent = try? c.decodeIfPresent(Bool.self, forKey: .persistent)
     }
 
     /// 实际发往上游厂商的模型 ID（当与 `model` 不同时展示，upstream `Try.Wire`）。
@@ -289,6 +349,8 @@ struct GatewayTryDTO: Codable, Sendable, Hashable {
         guard done == true, let status else { return false }
         return status < 400 && (fail ?? "").isEmpty
     }
+
+    var failLabel: String? { RoutingFormat.failLabel(fail) }
 }
 
 struct GatewaySeatPriceDTO: Codable, Sendable, Hashable {
@@ -337,12 +399,16 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
     var credits: Bool?
     var creditsLast: Bool?
     var price: GatewaySeatPriceDTO?
+    /// 并发会话已满跳过提示与预计空闲时间。
+    var sessionsFull: Int?
+    var sessionsFree: String?
 
     enum CodingKeys: String, CodingKey {
         case id, provider, name, icon, who, kind, model, fixed, fast, ultra, fallback
         case rest, balance, routing, why, used, known, reserve, aside, agent
         case plan, amount, limit, unit, due, renews, soon, lapse, rank, shared
         case context, lateTtft, lateTps, credits, creditsLast, price
+        case sessionsFull, sessionsFree
     }
 
     init(from decoder: Decoder) throws {
@@ -383,11 +449,19 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
         self.credits = try? c.decodeIfPresent(Bool.self, forKey: .credits)
         self.creditsLast = try? c.decodeIfPresent(Bool.self, forKey: .creditsLast)
         self.price = try? c.decodeIfPresent(GatewaySeatPriceDTO.self, forKey: .price)
+        self.sessionsFull = try? c.decodeIfPresent(Int.self, forKey: .sessionsFull)
+        self.sessionsFree = try? c.decodeIfPresent(String.self, forKey: .sessionsFree)
     }
 
     var usedPercent: Int? {
         guard let used else { return nil }
         return Int((used * 100).rounded())
+    }
+
+    /// 从 `rest` 对象提取冷却键（供 `POST /api/gateway/unrest` 解除冷却）。
+    var restKey: String? {
+        if let k = rest?.string("key"), !k.isEmpty { return k }
+        return nil
     }
 
     var isResting: Bool {
@@ -407,6 +481,7 @@ struct GatewayWeighedDTO: Codable, Sendable, Identifiable, Hashable {
             default: return why
             }
         }
+        if case .bool(true) = rest { return String(localized: "冷却中") }
         return nil
     }
 
@@ -754,9 +829,13 @@ final class RoutingViewModel {
 
     // MARK: - 历史模式切换
 
+    private var historyRequestID = UUID()
+
     /// 切换查看历史某一天
     func selectDay(_ day: String?, client: MagpieAPIClient) async {
         cancelPendingPublish()
+        let requestID = UUID()
+        historyRequestID = requestID
         guard let day else {
             // 切回 Live 实时流
             selectedDay = nil
@@ -779,12 +858,13 @@ final class RoutingViewModel {
         }
         selectedDay = day
         isLoading = true
+        defer { if historyRequestID == requestID { isLoading = false } }
         do {
             let history: GatewayHistoryDTO = try await client.send(
                 .get("/api/gateway/history", query: [URLQueryItem(name: "day", value: day)]),
                 as: GatewayHistoryDTO.self
             )
-            guard selectedDay == day, !Task.isCancelled else { return }
+            guard historyRequestID == requestID, !Task.isCancelled else { return }
             self.routes = (history.routes ?? []).sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
             self.totals = history.tallies
             self.lastUpdated = Date()
@@ -793,10 +873,9 @@ final class RoutingViewModel {
                 self.availableDays = fetchedDays
             }
         } catch {
-            guard selectedDay == day, !Task.isCancelled else { return }
+            guard historyRequestID == requestID, !Task.isCancelled else { return }
             self.errorMessage = APIError.message(for: error)
         }
-        isLoading = false
     }
 
     /// 拉取可用的历史日期列表
@@ -820,6 +899,135 @@ final class RoutingViewModel {
         } else {
             startRealtimeTrace(client: client)
         }
+    }
+
+    // MARK: - 单条路由 / 请求归档 / 回复内容 / 会话标题
+
+    /// `GET /api/gateway/route?id=<id>&day=<day>` 查询单条完整路由决策。
+    func fetchRoute(client: MagpieAPIClient, id: Int64, day: String? = nil) async -> GatewayRouteDTO? {
+        var query = [URLQueryItem(name: "id", value: "\(id)")]
+        if let day, !day.isEmpty {
+            query.append(URLQueryItem(name: "day", value: day))
+        }
+        return try? await client.send(.get("/api/gateway/route", query: query), as: GatewayRouteDTO.self)
+    }
+
+    /// `GET /api/gateway/remote-route` 查询 Remote magpie 远端节点的内部路由详情。
+    func fetchRemoteRoute(
+        client: MagpieAPIClient,
+        provider: String,
+        routeID: Int64,
+        key: String? = nil,
+        atMillis: Int64? = nil
+    ) async -> GatewayRouteDTO? {
+        var query = [
+            URLQueryItem(name: "provider", value: provider),
+            URLQueryItem(name: "route", value: "\(routeID)")
+        ]
+        if let key, !key.isEmpty { query.append(URLQueryItem(name: "key", value: key)) }
+        if let atMillis, atMillis > 0 { query.append(URLQueryItem(name: "at", value: "\(atMillis)")) }
+        struct Resp: Decodable {
+            var route: GatewayRouteDTO?
+            var error: String?
+        }
+        return (try? await client.send(.get("/api/gateway/remote-route", query: query), as: Resp.self))?.route
+    }
+
+    /// `GET /api/gateway/remote-plan` 获取 Remote magpie 远端模型的路由组规划。
+    func fetchRemotePlan(
+        client: MagpieAPIClient,
+        provider: String,
+        model: String,
+        key: String? = nil,
+        fresh: Bool = false
+    ) async -> JSONValue? {
+        var query = [
+            URLQueryItem(name: "provider", value: provider),
+            URLQueryItem(name: "model", value: model)
+        ]
+        if let key, !key.isEmpty { query.append(URLQueryItem(name: "key", value: key)) }
+        if fresh { query.append(URLQueryItem(name: "fresh", value: "1")) }
+        return try? await client.send(.get("/api/gateway/remote-plan", query: query), as: JSONValue.self)
+    }
+
+    /// 获取强类型的 Remote magpie 远端规划（含 `rests` / `resting` / `rest`）。
+    func fetchRemotePlanModel(
+        client: MagpieAPIClient,
+        provider: String,
+        model: String,
+        key: String? = nil,
+        fresh: Bool = false
+    ) async -> GatewayRemotePlanDTO? {
+        var query = [
+            URLQueryItem(name: "provider", value: provider),
+            URLQueryItem(name: "model", value: model)
+        ]
+        if let key, !key.isEmpty { query.append(URLQueryItem(name: "key", value: key)) }
+        if fresh { query.append(URLQueryItem(name: "fresh", value: "1")) }
+        return try? await client.send(.get("/api/gateway/remote-plan", query: query), as: GatewayRemotePlanDTO.self)
+    }
+
+    /// `GET /api/archive?date=<date>&id=<id>` 读取归档的请求/响应预览。
+    func fetchArchive(client: MagpieAPIClient, archiveRef: String) async throws -> ArchivePreviewDTO {
+        let parts = archiveRef.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2 else {
+            throw APIError.decoding(String(localized: "归档引用格式无效"))
+        }
+        return try await client.send(
+            .get("/api/archive", query: [
+                URLQueryItem(name: "date", value: String(parts[0])),
+                URLQueryItem(name: "id", value: String(parts[1]))
+            ]),
+            as: ArchivePreviewDTO.self,
+            timeout: 60
+        )
+    }
+
+    /// `GET /api/context/reply?id=<id>&day=<day>` 获取该请求的回复文本片段。
+    func fetchReply(client: MagpieAPIClient, routeID: Int64, day: String? = nil) async throws -> PromptReplyDTO {
+        var query = [URLQueryItem(name: "id", value: "\(routeID)")]
+        if let day, !day.isEmpty {
+            query.append(URLQueryItem(name: "day", value: day))
+        }
+        return try await client.send(.get("/api/context/reply", query: query), as: PromptReplyDTO.self, timeout: 60)
+    }
+
+    /// 解除网关上某个账号/密钥的冷却状态（`POST /api/gateway/unrest`）。
+    func unrest(client: MagpieAPIClient, key: String) async -> Bool {
+        guard !key.isEmpty else { return false }
+        struct Body: Encodable { let key: String }
+        struct Res: Decodable { let lifted: Bool? }
+        do {
+            let res: Res = try await client.send(
+                .post("/api/gateway/unrest", body: Body(key: key)),
+                as: Res.self
+            )
+            MagpieHaptics.success()
+            return res.lifted ?? true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    /// 获取长等待挂起请求的诊断报告（`GET /api/gateway/held/{name}`）。
+    func fetchHeldReport(client: MagpieAPIClient, name: String) async -> String? {
+        struct Res: Decodable { let text: String? }
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let res = try? await client.send(.get("/api/gateway/held/\(encoded)"), as: Res.self)
+        return res?.text
+    }
+
+    /// `POST /api/gateway/session-titles` 批量查询会话标题。
+    func fetchSessionTitles(client: MagpieAPIClient, sessions: [String]) async -> [String: String] {
+        guard !sessions.isEmpty else { return [:] }
+        struct Body: Encodable { let sessions: [String] }
+        struct Res: Decodable { let titles: [String: String]? }
+        let res = try? await client.send(
+            try Endpoint.post("/api/gateway/session-titles", body: Body(sessions: sessions)),
+            as: Res.self
+        )
+        return res?.titles ?? [:]
     }
 
     // MARK: - 计算指标
@@ -927,9 +1135,22 @@ enum RoutingFormat {
         return SharedFormatters.monthDayTime.string(from: date)
     }
 
+    /// 将上游 `gateway.Try.fail` 失败码映射为可读标签（按需收录，未收录返回 nil）。
+    static func failLabel(_ fail: String?) -> String? {
+        switch fail {
+        case "plugin_runtime": return String(localized: "Bun 未就绪")
+        default: return nil
+        }
+    }
+
     static func statusText(_ route: GatewayRouteDTO) -> String {
         if route.canceled == true { return String(localized: "已取消") }
-        if let status = route.status, status >= 400 { return "\(status)" }
+        if let status = route.status, status >= 400 {
+            if let label = route.tries?.last(where: { $0.fail != nil })?.failLabel {
+                return "\(status) · \(label)"
+            }
+            return "\(status)"
+        }
         if route.isPending { return String(localized: "进行中") }
         return String(localized: "成功")
     }
@@ -939,7 +1160,7 @@ enum RoutingFormat {
         case "smart": return String(localized: "智能")
         case "order": return String(localized: "顺序故障转移")
         case "rotate": return String(localized: "轮询")
-        case "usage": return String(localized: "用量最少")
+        case "usage": return String(localized: "最少使用")
         case "pace": return String(localized: "到期前用完")
         case "weight": return String(localized: "按权重")
         case "fast", "fastest", "speed": return String(localized: "速度优先")
@@ -991,12 +1212,22 @@ enum RoutingFormat {
             return String(localized: "\(agentName) 请求 \(modelName)：首选席位遭遇「\(why)」，已自动重路由转交至 \(to) 完成应答。")
         }
 
+        if route.isSuccess, (route.order?.count ?? 0) > 1,
+           let kind = route.kind?.lowercased(),
+           ["image", "video", "embedding", "rerank", "speech", "transcription"].contains(kind) {
+            let target = route.provider ?? String(localized: "备用席位")
+            return String(localized: "\(agentName) 发起媒体/检索请求 \(modelName)：已从 \(route.order?.count ?? 0) 个可用席位中选择 \(target) 应答（按请求量/顺序/单价排序），耗时 \(latency(route.millis))。")
+        }
+
         if route.isRerouted, route.isSuccess {
             let target = route.focusedAttempt?.model ?? route.provider ?? String(localized: "备用席位")
             return String(localized: "\(agentName) 请求 \(modelName)：经历首轮故障转移，最终由 \(target) 成功接单，耗时 \(latency(route.millis))。")
         }
 
         if route.isError {
+            if route.tries?.last(where: { $0.fail != nil })?.fail == "plugin_runtime" {
+                return String(localized: "\(agentName) 请求 \(modelName) 未到达厂商：运行插件所需的 Bun 未就绪（不触发账号冷却），magpie 会自动下载 Bun。")
+            }
             let err = route.error ?? "HTTP \(route.status ?? 500)"
             return String(localized: "\(agentName) 请求 \(modelName) 失败：\(err)。没有候选席位能完成本次调用。")
         }
@@ -1012,4 +1243,34 @@ enum RoutingFormat {
         }
         return String(localized: "\(agentName) 请求 \(modelName)，由 \(prov) 成功应答，耗时 \(ms)。")
     }
+}
+
+// MARK: - Remote magpie 远端规划（c58fbe3）
+
+struct GatewayRemotePlanDTO: Codable, Sendable, Hashable {
+    var group: String?
+    var name: String?
+    var routing: String?
+    var rests: Bool?
+    var members: [GatewayRemotePlanMemberDTO]?
+}
+
+struct GatewayRemotePlanMemberDTO: Codable, Sendable, Identifiable, Hashable {
+    var provider: String?
+    var model: String?
+    var custom: Bool?
+    var ready: Int?
+    var resting: Int?
+    var rest: GatewayRemotePlanRestDTO?
+
+    var id: String { "\(provider ?? "")/\(model ?? "")" }
+}
+
+struct GatewayRemotePlanRestDTO: Codable, Sendable, Hashable {
+    var why: String
+    var status: Int?
+    var by: String?
+    var rate: Bool?
+    var cap: Bool?
+    var until: String?
 }

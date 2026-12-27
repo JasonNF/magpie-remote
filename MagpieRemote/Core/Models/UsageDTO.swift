@@ -88,12 +88,41 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
     var readError: String?
     var windows: [QuotaWindowDTO]?
     var actions: [QuotaActionDTO]?
+    var off: Bool?
+    var lastServedAt: String?
+    var checkin: Checkin?
+    var daily: Daily?
+    var moreDaily: [Daily]?
+
+    struct Checkin: Codable, Sendable, Hashable {
+        var day: String?
+        var outcome: String?
+        var credit: Double?
+    }
+
+    struct Daily: Codable, Sendable, Hashable {
+        struct Sample: Codable, Sendable, Hashable {
+            var day: String
+            var used: Double
+        }
+        var window: String?
+        var days: [Sample]?
+    }
+
+    /// 只取合计窗口，月度积分和额外积分已包含在合计中。
+    var creditHistory: [Daily.Sample] {
+        guard let name = creditSummaryWindow?.name else { return [] }
+        let series = [daily].compactMap { $0 } + (moreDaily ?? [])
+        let days = series.first { $0.window == name }?.days ?? []
+        return Array(days.sorted { $0.day > $1.day }.prefix(7))
+    }
 
     /// 同一 Provider 可能有多个账号，账号名必须参与标识，否则 ForEach 会收到重复 ID。
     var id: String { "\(provider)-\(name)-\(user ?? "")" }
 
     enum CodingKeys: String, CodingKey {
         case provider, name, user, icon, plan, balance, error, readAt, readError, windows, actions
+        case off, lastServedAt, checkin, daily, moreDaily
     }
 
     init(
@@ -131,6 +160,11 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         error = QuotaDecoding.string(c, .error)
         readAt = QuotaDecoding.string(c, .readAt)
         readError = QuotaDecoding.string(c, .readError)
+        off = try? c.decodeIfPresent(Bool.self, forKey: .off)
+        lastServedAt = QuotaDecoding.time(c, .lastServedAt)
+        checkin = try? c.decodeIfPresent(Checkin.self, forKey: .checkin)
+        daily = try? c.decodeIfPresent(Daily.self, forKey: .daily)
+        moreDaily = (try? c.decode([QuotaDecoding.Lossy<Daily>].self, forKey: .moreDaily))?.compactMap(\.value)
         actions = try? c.decodeIfPresent([QuotaActionDTO].self, forKey: .actions)
         if let raw = try? c.decodeIfPresent([QuotaDecoding.Lossy<QuotaWindowDTO>].self, forKey: .windows) {
             windows = raw.compactMap(\.value)
@@ -179,11 +213,38 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         /// 用完也不会停用账号。
         var aside: Bool?
 
+        var text: Bool?
+        var balanceText: String?
+        var marker: Double?
+        var credits: Bool?
+        var forModels: [String]?
+
+        /// 钱包/积分型余额窗口（`Balance` 或 `BalanceText` 有值时直接显示余额而非 0% 进度条，c0c382e1）。
+        var isWalletWindow: Bool {
+            balance != nil || !(balanceText ?? "").isEmpty
+        }
+
+        var formattedWalletBalance: String? {
+            if let balanceText, !balanceText.isEmpty { return balanceText }
+            guard let balance else { return nil }
+            let nf = NumberFormatter()
+            nf.numberStyle = .decimal
+            nf.maximumFractionDigits = abs(balance.rounded() - balance) < 0.005 ? 0 : 2
+            let numStr = nf.string(from: NSNumber(value: balance)) ?? String(format: "%.2f", balance)
+            if let unit, !unit.isEmpty {
+                if unit == "$" || unit == "¥" || unit == "€" {
+                    return "\(unit)\(numStr)"
+                }
+                return "\(numStr) \(unit)"
+            }
+            return numStr
+        }
+
         var id: String { name }
 
         enum CodingKeys: String, CodingKey {
             case name, used, remaining, resetsAt, startsAt, period, display, amount, limit, unit
-            case balance, runsOutAt, runsOut, aside
+            case balance, runsOutAt, runsOut, aside, text, balanceText, marker, credits, forModels
         }
 
         init(
@@ -234,6 +295,11 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
             balance = QuotaDecoding.number(c, .balance)
             runsOutAt = QuotaDecoding.time(c, .runsOutAt)
             runsOut = QuotaDecoding.number(c, .runsOut)
+            text = try? c.decodeIfPresent(Bool.self, forKey: .text)
+            balanceText = QuotaDecoding.string(c, .balanceText)
+            marker = QuotaDecoding.number(c, .marker)
+            credits = try? c.decodeIfPresent(Bool.self, forKey: .credits)
+            forModels = try? c.decodeIfPresent([String].self, forKey: .forModels)
             aside = try? c.decodeIfPresent(Bool.self, forKey: .aside)
         }
 
@@ -263,9 +329,11 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         }
 
         /// 极小占比也要可读：0.09% 不能显示成 0%，更不能显示成 9%。
-        var percentText: String {
+        var percentText: String { percentText(showLeft: false) }
+
+        func percentText(showLeft: Bool) -> String {
             guard hasPercent else { return "—" }
-            let p = percentUsed
+            let p = showLeft ? 100 - percentUsed : percentUsed
             if p == 0 { return "0%" }
             if p < 0.1 { return "<0.1%" }
             if p < 10 { return String(format: "%.1f%%", p) }
@@ -277,7 +345,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         /// 按数量计的窗口（有总量），如 WorkBuddy credits。
         var isCreditCount: Bool {
             guard let limit, limit > 0 else { return false }
-            return (unit ?? "").lowercased() == "credits"
+            return credits == true || (unit ?? "").lowercased() == "credits"
         }
 
         /// 已用数量：优先服务端给的 `amount`，否则用百分比折算。
@@ -308,8 +376,8 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
             if let limit, limit > 0, let usedAmount, isCreditCount {
                 return "\(QuotaFormat.amount(usedAmount)) / \(QuotaFormat.amount(limit))"
             }
+            if let formattedWalletBalance { return formattedWalletBalance }
             if let display, !display.isEmpty, display.lowercased() != "unknown" { return display }
-            if let balance { return "\(QuotaFormat.amount(balance)) \(unitLabel)".trimmingCharacters(in: .whitespaces) }
             return nil
         }
 
@@ -467,6 +535,20 @@ struct UsageGroupDTO: Codable, Sendable, Identifiable {
         tokens ?? ((input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0))
     }
 
+    /// 缓存命中率（`cache_read / (cache_read + input)`）；上游在调用 ≥ 5 次且命中率 < 50% 时标红（dc1b73a9）。
+    var cacheHitRate: Double? {
+        let read = cacheRead ?? 0
+        let inp = input ?? 0
+        let sum = read + inp
+        guard sum > 0 else { return nil }
+        return Double(read) / Double(sum)
+    }
+
+    var isLowCacheHit: Bool {
+        guard (calls ?? 0) >= 5, let rate = cacheHitRate else { return false }
+        return rate < 0.5
+    }
+
     /// 对齐 upstream `usage.Totals.Speed()`：优先使用单条精确值或 2% 直方图中位速度。
     var effectiveTPS: Double? {
         if let tps, tps > 0 { return tps }
@@ -594,6 +676,9 @@ struct UsageLedgerDTO: Codable, Sendable {
     var speeds: [UsageModelSpeedDTO]?
     var providerSpeeds: [UsageProviderSpeedDTO]?
     var tools: [UsageToolCallsDTO]?
+    /// 远端 magpie 计算机状态（`#6211`）与会话标签汇总。
+    var remotes: [UsageRemoteStateDTO]?
+    var labels: [SessionLabelCountDTO]?
 
     enum CodingKeys: String, CodingKey {
         case rows, total, offset, bucket, day, period
@@ -603,8 +688,20 @@ struct UsageLedgerDTO: Codable, Sendable {
         case cost, unpriced, agents, providers, accounts, callerKeys
         case speeds
         case providerSpeeds = "provider_speeds"
-        case tools
+        case tools, remotes, labels
     }
+}
+
+struct UsageRemoteStateDTO: Codable, Sendable, Identifiable, Hashable {
+    var provider: String
+    var name: String
+    var key: String?
+    var computer: String?
+    var state: String
+    var at: String?
+    var reading: Bool?
+
+    var id: String { provider }
 }
 
 struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
@@ -627,6 +724,12 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
     var cost: Double?
     var priced: Bool?
     var status: Int?
+    var upstreamStatus: Int?
+    var usageUnknown: Bool?
+    var askedEffort: String?
+    var requestType: String?
+    var tierSent: String?
+    var tierServed: String?
     var error: String?
     var millis: Int64?
     var ttft: Int64?
@@ -635,6 +738,8 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
     var callerKeyLabel: String?
     var access: String?
     var canceled: Bool?
+    var labels: [String]?
+    var title: String?
 
     var id: String {
         "\(routeId ?? 0)-\(time ?? "")-\(model ?? "")-\(input ?? 0)"
@@ -647,6 +752,15 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
 
     var totalTokens: Int {
         (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+    }
+
+    /// 闪电标数量：1 = Fast / Priority，2 = Ultrafast，0 = 非加速或仅请求未实际发送。
+    var fastBoltCount: Int {
+        let sent = (tierSent ?? "").lowercased()
+        let served = (tierServed ?? "").lowercased()
+        if sent == "ultrafast" || served == "ultrafast" { return 2 }
+        if sent == "priority" || sent == "fast" || served == "priority" || served == "fast" { return 1 }
+        return 0
     }
 
     var displayAgent: String { agentName ?? agent ?? "—" }
@@ -673,11 +787,94 @@ struct UsageLedgerRowDTO: Codable, Sendable, Identifiable {
         case cacheRead = "cache_read"
         case cacheWrite = "cache_write"
         case cost, priced, status
+        case upstreamStatus = "upstream_status"
+        case usageUnknown = "usage_unknown"
+        case askedEffort = "asked_effort"
+        case requestType = "request_type"
+        case tierSent = "tier_sent"
+        case tierServed = "tier_served"
         case error = "err"
         case millis = "ms"
         case ttft = "ttft_ms"
         case source
         case callerKeyId, callerKeyLabel, access, canceled
+        case labels, title
+    }
+}
+
+/// `GET /api/usage/recap?year=` 年度回顾报告（`usageapi.Recap`）。
+struct UsageRecapDTO: Codable, Sendable, Hashable {
+    var year: Int?
+    var from: String?
+    var to: String?
+    var years: [Int]?
+    var calls: Int?
+    var input: Int?
+    var output: Int?
+    var cacheRead: Int?
+    var cacheWrite: Int?
+    var reasoning: Int?
+    var cost: Double?
+    var days: Int?
+    var busiest: UsageRecapDayDTO?
+    var models: [UsageRecapShareDTO]?
+    var agents: [UsageRecapShareDTO]?
+    var providers: [UsageRecapShareDTO]?
+
+    var totalTokens: Int {
+        (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case year, from, to, years, calls, input, output
+        case cacheRead = "cache_read"
+        case cacheWrite = "cache_write"
+        case reasoning, cost, days, busiest, models, agents, providers
+    }
+}
+
+struct UsageRecapDayDTO: Codable, Sendable, Hashable {
+    var day: String?
+    var date: String?
+    var calls: Int?
+    var tokens: Int?
+    var cost: Double?
+
+    var displayDate: String { day ?? date ?? "—" }
+}
+
+struct UsageRecapShareDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String?
+    var name: String?
+    var icon: String?
+    var calls: Int?
+    var tokens: Int?
+    var cost: Double?
+    var share: Double?
+
+    var stableID: String { id ?? name ?? UUID().uuidString }
+    var displayName: String { (name?.isEmpty == false ? name! : (id ?? "—")) }
+}
+
+/// `GET /api/usage/spendcaps` API Key 花费上限与提供商预算卡片（`spendCap`）。
+struct SpendCapCardDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var provider: String
+    var name: String
+    var icon: String?
+    var key: String?
+    var period: String?
+    var amount: Double?
+    var currency: String?
+    var spent: Double?
+    var used: Int64?
+    var reset: String?
+    var held: Bool?
+    var unknown: Bool?
+
+    var ratio: Double {
+        guard let amount, amount > 0, let spent else { return 0 }
+        return min(max(spent / amount, 0), 1.5)
     }
 }
 
@@ -717,6 +914,32 @@ struct UsageAccountDTO: Codable, Sendable, Identifiable {
     var providers: [String]?
 
     var displayName: String { (name?.isEmpty == false ? name! : id) }
+}
+
+/// `GET /api/usage/quotas/history` 单账号配额历史（upstream `provider.QuotaHistory`）。
+struct QuotaHistoryDTO: Codable, Sendable, Identifiable, Hashable {
+    var provider: String
+    var user: String?
+    var lines: [QuotaHistoryLineDTO]?
+
+    var id: String { "\(provider)-\(user ?? "")" }
+}
+
+struct QuotaHistoryLineDTO: Codable, Sendable, Identifiable, Hashable {
+    var name: String
+    var points: [QuotaHistoryPointDTO]?
+
+    var id: String { name }
+}
+
+struct QuotaHistoryPointDTO: Codable, Sendable, Hashable {
+    var at: String?
+    var left: Double?
+
+    /// 上游 `QuotaPoint.Left` 已是 0–100 剩余百分比，直接裁剪，不做 0–1 缩放。
+    var percentLeft: Double? {
+        left.map { min(max($0, 0.0), 100.0) }
+    }
 }
 
 // MARK: - Heatmap

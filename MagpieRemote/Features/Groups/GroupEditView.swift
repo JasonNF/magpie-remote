@@ -3,8 +3,9 @@ import SwiftUI
 /// 新建 / 编辑路由组：对齐官方 Routing 页的组编辑面板。
 /// 支持策略、亲和性、成员排序、模型选择与「仅经路由组使用」。
 struct GroupEditView: View {
-    /// nil = 新建；否则编辑该组。
+    /// nil = 新建；否则编辑该组（含自动发现组原地保存）。
     let editing: GroupDTO?
+    var onSaved: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(AppModel.self) private var app
@@ -12,12 +13,14 @@ struct GroupEditView: View {
 
     @State private var nameDraft = ""
     @State private var idDraft = ""
+    @State private var listedAsDraft = ""
     @State private var routingDraft = "smart"
     @State private var affinityDraft = ""
     @State private var unlistedDraft = false
     @State private var sinkDraft = false
     @State private var members: [String] = []
     @State private var showingMemberPicker = false
+    @State private var showingMemberReorder = false
     @State private var showingManualMember = false
     @State private var manualMember = ""
     @State private var isSaving = false
@@ -27,19 +30,37 @@ struct GroupEditView: View {
     @State private var classifierMoreDraft: [String] = []
     @State private var classifyPromptDraft = ""
     @State private var rulesDraft = ""
+    @State private var speedDraft = ""
+    @State private var standardDraft: [String] = []
+    @State private var ruleOnlyDraft: Set<String> = []
+    @State private var noRerouteDraft = false
+    @State private var planPreview: GroupPlanDTO?
+    @State private var isLoadingPlan = false
+    @State private var planTask: Task<Void, Never>?
     @State private var showingAdvanced = false
     @State private var rulesError: String?
 
     private var isEditing: Bool { editing != nil }
-    private var fromID: String? {
-        guard let editing, !editing.isAuto else { return nil }
-        return editing.id
-    }
+    private var fromID: String? { editing?.id }
+    private var matchedSet: Set<String> { Set(editing?.matched ?? []) }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    if editing?.auto == true {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "wand.and.stars")
+                                .foregroundStyle(MagpieTheme.accent)
+                            Text(String(localized: "此组由 magpie 自动发现，保存修改后会保留原标识并转为你的自定义配置。"))
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.textSecondary)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .magpieCard(padding: 12)
+                    }
+
                     if let saveError {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -81,7 +102,31 @@ struct GroupEditView: View {
                 }
             }
             .sheet(isPresented: $showingMemberPicker) {
-                GroupMemberPicker(models: viewModel.models, selected: $members)
+                let pickerModels: [GroupModelRefDTO] = {
+                    var seen = Set<String>()
+                    return (viewModel.models + viewModel.media).filter { seen.insert($0.id).inserted }
+                }()
+                GroupMemberPicker(models: pickerModels, matchedIDs: matchedSet, selected: $members)
+            }
+            .sheet(isPresented: $showingMemberReorder) {
+                let currentInfo = viewModel.group(id: editing?.id ?? "")?.memberInfo ?? editing?.memberInfo ?? []
+                GroupMemberOrderSheet(
+                    groupName: nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? (editing?.name ?? String(localized: "新建路由组"))
+                        : nameDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                    initialMembers: members,
+                    memberInfo: currentInfo,
+                    modelCatalog: viewModel.models,
+                    matchedIDs: matchedSet,
+                    offIDs: Set(editing?.off ?? []),
+                    weights: editing?.weights ?? [:],
+                    isAutoOrigin: editing?.auto == true,
+                    mode: .draft { reordered in
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            members = reordered
+                        }
+                    }
+                )
             }
             .alert(String(localized: "手动添加成员"), isPresented: $showingManualMember) {
                 TextField("provider/model", text: $manualMember)
@@ -100,6 +145,27 @@ struct GroupEditView: View {
             }
             .task { primeIfNeeded() }
             .onAppear { primeIfNeeded() }
+            .onChange(of: showingAdvanced) { _, open in
+                if open { schedulePlanPreview() }
+            }
+            .onChange(of: routingDraft) { _, _ in
+                if showingAdvanced { schedulePlanPreview() }
+            }
+            .onChange(of: ruleOnlyDraft) { _, _ in
+                if showingAdvanced { schedulePlanPreview() }
+            }
+            .onChange(of: members) { _, _ in
+                if showingAdvanced { schedulePlanPreview() }
+            }
+            .onChange(of: affinityDraft) { _, _ in
+                if showingAdvanced { schedulePlanPreview() }
+            }
+            .onChange(of: sinkDraft) { _, _ in
+                if showingAdvanced { schedulePlanPreview() }
+            }
+            .onChange(of: speedDraft) { _, _ in
+                if showingAdvanced { schedulePlanPreview() }
+            }
         }
     }
 
@@ -127,7 +193,17 @@ struct GroupEditView: View {
                     .padding(10)
                     .background(MagpieTheme.cardSecondary)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Text("group/\(slugifiedID)")
+                let trimmedListed = listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                let previewRef: String = {
+                    if !trimmedListed.isEmpty && editing?.isAuto != true {
+                        return "group/\(trimmedListed)"
+                    }
+                    if editing != nil && slugifiedID == editing?.id {
+                        return editing!.ref
+                    }
+                    return "group/\(slugifiedID)"
+                }()
+                Text(String(localized: "Agent 选择标识：\(previewRef)"))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(MagpieTheme.accent)
             }
@@ -203,6 +279,29 @@ struct GroupEditView: View {
                 .tint(MagpieTheme.textSecondary)
             }
 
+            if affinityDraft == "strict" {
+                Divider().background(MagpieTheme.borderSubtle)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(localized: "原账号失联时"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(MagpieTheme.textPrimary)
+                        Text(String(localized: "已绑定的账号停用、移除或改绑时如何处理旧对话"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.textMuted)
+                    }
+                    Spacer()
+                    Picker("", selection: $noRerouteDraft) {
+                        Text(String(localized: "重新路由")).tag(false)
+                        Text(String(localized: "拒绝请求 (400)")).tag(true)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .tint(MagpieTheme.textSecondary)
+                }
+            }
+
             Divider().background(MagpieTheme.borderSubtle)
 
             Toggle(isOn: $sinkDraft) {
@@ -224,6 +323,26 @@ struct GroupEditView: View {
     private var advancedCard: some View {
         DisclosureGroup(isExpanded: $showingAdvanced) {
             VStack(alignment: .leading, spacing: 12) {
+                if editing?.isAuto != true {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(String(localized: "对外展示 ID（列为 / Listed as）"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(MagpieTheme.textMuted)
+                        TextField(slugifiedID.isEmpty ? "GLM-5.3-Flash" : slugifiedID, text: $listedAsDraft)
+                            .font(.system(size: 12, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(9)
+                            .background(MagpieTheme.cardSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Text(String(localized: "留空则按 ID 显示；填写自定义大小写名称后，Agent 与 /v1/models 会显示为 group/\(listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (slugifiedID.isEmpty ? "id" : slugifiedID) : listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines))。"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.textMuted)
+                    }
+
+                    Divider().background(MagpieTheme.borderSubtle)
+                }
+
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(localized: "分类器"))
@@ -265,26 +384,84 @@ struct GroupEditView: View {
                         }
 
                         if !classifierMoreDraft.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(classifierMoreDraft, id: \.self) { id in
-                                        HStack(spacing: 4) {
-                                            Text(id)
-                                                .font(.system(size: 10, design: .monospaced))
-                                            Button {
-                                                classifierMoreDraft.removeAll { $0 == id }
-                                            } label: {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .font(.system(size: 10))
+                            VStack(spacing: 0) {
+                                ForEach(Array(classifierMoreDraft.enumerated()), id: \.element) { index, id in
+                                    HStack(spacing: 8) {
+                                        Text("\(index + 1)")
+                                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                                            .foregroundStyle(MagpieTheme.textMuted)
+                                            .frame(width: 18, height: 18)
+                                            .background(MagpieTheme.pill, in: Circle())
+
+                                        Text(viewModel.deciders.first(where: { $0.id == id })?.displayName ?? id)
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(MagpieTheme.textPrimary)
+                                            .lineLimit(1)
+
+                                        Spacer(minLength: 4)
+
+                                        if classifierMoreDraft.count >= 2 {
+                                            HStack(spacing: 5) {
+                                                Button {
+                                                    moveBackupClassifier(index, by: -1)
+                                                } label: {
+                                                    Image(systemName: "chevron.up")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                        .foregroundStyle(index == 0 ? MagpieTheme.textMuted.opacity(0.35) : MagpieTheme.textPrimary)
+                                                        .frame(width: 26, height: 26)
+                                                        .background(
+                                                            index == 0 ? MagpieTheme.pill.opacity(0.45) : MagpieTheme.pill,
+                                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                        )
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .disabled(index == 0)
+                                                .accessibilityLabel(String(localized: "上移"))
+
+                                                Button {
+                                                    moveBackupClassifier(index, by: 1)
+                                                } label: {
+                                                    Image(systemName: "chevron.down")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                        .foregroundStyle(index == classifierMoreDraft.count - 1 ? MagpieTheme.textMuted.opacity(0.35) : MagpieTheme.textPrimary)
+                                                        .frame(width: 26, height: 26)
+                                                        .background(
+                                                            index == classifierMoreDraft.count - 1 ? MagpieTheme.pill.opacity(0.45) : MagpieTheme.pill,
+                                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                        )
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .disabled(index == classifierMoreDraft.count - 1)
+                                                .accessibilityLabel(String(localized: "下移"))
                                             }
-                                            .buttonStyle(.plain)
                                         }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(MagpieTheme.pill, in: Capsule())
+
+                                        Button {
+                                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                                classifierMoreDraft.removeAll { $0 == id }
+                                            }
+                                            MagpieHaptics.light()
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(MagpieTheme.textMuted)
+                                                .frame(width: 26, height: 26)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(String(localized: "移除"))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+
+                                    if index < classifierMoreDraft.count - 1 {
+                                        Divider().background(MagpieTheme.borderSubtle).padding(.leading, 34)
                                     }
                                 }
                             }
+                            .background(MagpieTheme.cardSecondary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
                     }
                 }
@@ -303,9 +480,18 @@ struct GroupEditView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(String(localized: "规则 (JSON 数组)"))
+                    HStack {
+                        Text(String(localized: "规则 (JSON 数组)"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(MagpieTheme.textMuted)
+                        Spacer()
+                        Button(String(localized: "插入 Token 暂停规则")) {
+                            insertPauseAmountRule()
+                        }
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(MagpieTheme.textMuted)
+                        .foregroundStyle(MagpieTheme.accent)
+                        .buttonStyle(.plain)
+                    }
                     TextEditor(text: $rulesDraft)
                         .font(.system(size: 10.5, design: .monospaced))
                         .scrollContentBackground(.hidden)
@@ -315,9 +501,13 @@ struct GroupEditView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Text(String(localized: "每条形如 {\"use\":\"provider/model\",\"intent\":\"a hard task…\"}，另可带 effort 与 compact。留空则不写规则。"))
+                    Text(String(localized: "每条形如 {\"use\":\"provider/model\",\"intent\":\"a hard task…\"}，另可带 effort 与 compact；暂停规则可带 after: {\"tokens\":100000000,\"cacheReads\":false,\"time\":{\"from\":\"08:30\",\"to\":\"17:30\"}}。留空则不写规则。"))
                         .font(.caption2)
                         .foregroundStyle(MagpieTheme.textMuted)
+                }
+
+                if !members.isEmpty {
+                    ruleOnlyPicker
                 }
 
                 if let rulesError {
@@ -325,6 +515,14 @@ struct GroupEditView: View {
                         .font(.caption)
                         .foregroundStyle(MagpieTheme.red)
                 }
+
+                if hasFastMember || !speedDraft.isEmpty {
+                    Divider().background(MagpieTheme.borderSubtle)
+                    speedControlSection
+                }
+
+                Divider().background(MagpieTheme.borderSubtle)
+                GroupPlanPreviewBlock(plan: planPreview, isLoading: isLoadingPlan)
             }
             .padding(.top, 10)
         } label: {
@@ -336,7 +534,7 @@ struct GroupEditView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(MagpieTheme.textPrimary)
                 Spacer()
-                if !classifierDraft.isEmpty || !rulesDraft.isEmpty {
+                if !classifierDraft.isEmpty || !rulesDraft.isEmpty || !listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     MagpieStatusChip(text: String(localized: "已配置"), color: MagpieTheme.purple)
                 }
             }
@@ -348,7 +546,7 @@ struct GroupEditView: View {
     // MARK: - 成员
     private var membersCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(String(localized: "成员（按顺序尝试）"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(MagpieTheme.textMuted)
@@ -356,6 +554,20 @@ struct GroupEditView: View {
                     .font(.caption2)
                     .foregroundStyle(MagpieTheme.textMuted)
                 Spacer()
+                if members.count >= 2 {
+                    Button {
+                        showingMemberReorder = true
+                    } label: {
+                        Label(String(localized: "拖动排序"), systemImage: "arrow.up.arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(MagpieTheme.accentSoft, in: Capsule())
+                            .foregroundStyle(MagpieTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Button {
                     showingMemberPicker = true
                 } label: {
@@ -370,9 +582,12 @@ struct GroupEditView: View {
                 } label: {
                     Image(systemName: "keyboard")
                         .font(.caption.weight(.semibold))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(MagpieTheme.textSecondary)
+                .accessibilityLabel(String(localized: "手动添加成员"))
             }
             .padding(.horizontal, 4)
 
@@ -400,16 +615,28 @@ struct GroupEditView: View {
                 }
                 .magpieCard(padding: 0)
 
-                Text(String(localized: "在组内，模型会按此顺序参与故障转移；Smart / Rotate 等策略会在此基础上权衡。"))
-                    .font(.caption2)
-                    .foregroundStyle(MagpieTheme.textMuted)
-                    .padding(.horizontal, 4)
+                Text(
+                    members.count >= 2
+                        ? String(localized: "在组内，模型会按此顺序参与故障转移；可点「拖动排序」直接拖拽，或用行尾箭头微调。")
+                        : String(localized: "在组内，模型会按此顺序参与故障转移；Smart / Rotate 等策略会在此基础上权衡。")
+                )
+                .font(.caption2)
+                .foregroundStyle(MagpieTheme.textMuted)
+                .padding(.horizontal, 4)
             }
         }
     }
 
     private func memberRow(_ member: String, index: Int) -> some View {
-        HStack(spacing: 11) {
+        let providerID = member.split(separator: "/").first.map(String.init) ?? member
+        let info = (viewModel.group(id: editing?.id ?? "")?.memberInfo ?? editing?.memberInfo)?.first { $0.id == member }
+        let catalogRef = viewModel.models.first { $0.id == member }
+        let isMatched = matchedSet.contains(member)
+        let displayName = info?.displayName ?? catalogRef?.displayName ?? member
+        let iconName = info?.icon ?? catalogRef?.icon ?? providerID
+        let iconTitle = info?.name ?? catalogRef?.providerName ?? member
+
+        return HStack(spacing: 10) {
             Text("\(index + 1)")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
                 .foregroundStyle(index == 0 ? MagpieTheme.accent : MagpieTheme.textMuted)
@@ -417,20 +644,26 @@ struct GroupEditView: View {
                 .background(index == 0 ? MagpieTheme.accentSoft : MagpieTheme.pill)
                 .clipShape(Circle())
 
-            let providerID = member.split(separator: "/").first.map(String.init) ?? member
-            let info = viewModel.group(id: editing?.id ?? "")?.memberInfo?.first { $0.id == member }
-            MagpieIconView(icon: info?.icon ?? providerID, name: info?.name ?? member, size: 28, cornerRadius: 6)
+            MagpieIconView(icon: iconName, name: iconTitle, size: 28, cornerRadius: 6)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(info?.displayName ?? member)
-                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(MagpieTheme.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(displayName)
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(MagpieTheme.textPrimary)
+                        .lineLimit(1)
+                    if isMatched {
+                        MagpieStatusChip(text: String(localized: "规则匹配"), color: MagpieTheme.purple)
+                    }
+                }
                 HStack(spacing: 6) {
                     Text(member)
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(MagpieTheme.textMuted)
                         .lineLimit(1)
+                    if ruleOnlyDraft.contains(member) {
+                        MagpieStatusChip(text: String(localized: "仅按规则"), color: MagpieTheme.purple)
+                    }
                     if let billing = info?.billing, !billing.isEmpty {
                         MagpieStatusChip(text: billing.uppercased(), color: billing == "plan" ? MagpieTheme.green : MagpieTheme.amber)
                     }
@@ -439,34 +672,61 @@ struct GroupEditView: View {
 
             Spacer(minLength: 4)
 
-            Button {
-                moveMember(index, by: -1)
-            } label: {
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(index == 0 ? MagpieTheme.textMuted.opacity(0.3) : MagpieTheme.textSecondary)
-            }
-            .buttonStyle(.plain)
-            .disabled(index == 0)
+            if members.count >= 2 {
+                HStack(spacing: 6) {
+                    Button {
+                        moveMember(index, by: -1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(index == 0 ? MagpieTheme.textMuted.opacity(0.35) : MagpieTheme.textPrimary)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                index == 0 ? MagpieTheme.pill.opacity(0.45) : MagpieTheme.pill,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(index == 0)
+                    .accessibilityLabel(String(localized: "上移"))
 
-            Button {
-                moveMember(index, by: 1)
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(index == members.count - 1 ? MagpieTheme.textMuted.opacity(0.3) : MagpieTheme.textSecondary)
+                    Button {
+                        moveMember(index, by: 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(index == members.count - 1 ? MagpieTheme.textMuted.opacity(0.35) : MagpieTheme.textPrimary)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                index == members.count - 1 ? MagpieTheme.pill.opacity(0.45) : MagpieTheme.pill,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(index == members.count - 1)
+                    .accessibilityLabel(String(localized: "下移"))
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(index == members.count - 1)
 
-            Button {
-                members.remove(at: index)
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(MagpieTheme.red.opacity(0.85))
+            if !isMatched {
+                Button {
+                    _ = withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        ruleOnlyDraft.remove(member)
+                        members.remove(at: index)
+                    }
+                    MagpieHaptics.light()
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(MagpieTheme.red.opacity(0.85))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "移除"))
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -494,6 +754,15 @@ struct GroupEditView: View {
         MagpieHaptics.light()
     }
 
+    private func moveBackupClassifier(_ index: Int, by offset: Int) {
+        let target = index + offset
+        guard classifierMoreDraft.indices.contains(index), classifierMoreDraft.indices.contains(target) else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            classifierMoreDraft.swapAt(index, target)
+        }
+        MagpieHaptics.light()
+    }
+
     private func primeIfNeeded() {
         guard !primed else { return }
         primed = true
@@ -503,29 +772,198 @@ struct GroupEditView: View {
             routingDraft = "smart"
             return
         }
-        nameDraft = editing.isAuto ? "\(editing.name)" : editing.name
-        idDraft = editing.isAuto ? slugifiedCopyID(editing) : editing.id
-        routingDraft = editing.routing ?? "smart"
+        nameDraft = editing.name
+        idDraft = editing.id
+        listedAsDraft = editing.listedAs ?? ""
+        if !listedAsDraft.isEmpty { showingAdvanced = true }
+        routingDraft = (editing.routing?.isEmpty == false) ? editing.routing! : "smart"
         affinityDraft = editing.affinity ?? ""
         unlistedDraft = editing.unlists ?? false
         sinkDraft = editing.sink ?? false
-        members = editing.members ?? []
+        speedDraft = editing.speed ?? ""
+        standardDraft = editing.standard ?? []
+        ruleOnlyDraft = Set(editing.ruleOnly ?? [])
+        noRerouteDraft = editing.noReroute ?? false
+        members = editing.orderedMembers
         classifierDraft = editing.classifier ?? ""
         classifierMoreDraft = editing.classifierMore ?? []
         classifyPromptDraft = editing.classifyPrompt ?? ""
         rulesDraft = editing.rules?.prettyText ?? ""
     }
 
-    private func slugifiedCopyID(_ group: GroupDTO) -> String {
-        let base = group.id + "-copy"
-        var candidate = base
-        var index = 2
-        let existing = Set(viewModel.groups.map(\.id))
-        while existing.contains(candidate) {
-            candidate = "\(base)-\(index)"
-            index += 1
+    private var hasFastMember: Bool {
+        let infoList = viewModel.group(id: editing?.id ?? "")?.memberInfo ?? editing?.memberInfo ?? []
+        return members.contains { m in
+            if infoList.first(where: { $0.id == m })?.canFast == true { return true }
+            if viewModel.models.first(where: { $0.id == m })?.canFast == true { return true }
+            return false
         }
-        return candidate
+    }
+
+    private var hasUltraMember: Bool {
+        let infoList = viewModel.group(id: editing?.id ?? "")?.memberInfo ?? editing?.memberInfo ?? []
+        return members.contains { m in
+            if infoList.first(where: { $0.id == m })?.ultraOK == true { return true }
+            if viewModel.models.first(where: { $0.id == m })?.ultraOK == true { return true }
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var speedControlSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(localized: "组级快速模式 (Speed)"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(MagpieTheme.textPrimary)
+                    Text(String(localized: "统一为组内支持快模式的成员开启，个别成员可例外保持标准"))
+                        .font(.caption2)
+                        .foregroundStyle(MagpieTheme.textMuted)
+                }
+                Spacer()
+                Picker("", selection: $speedDraft) {
+                    Text(String(localized: "跟随 Agent")).tag("")
+                    Text("Fast").tag("priority")
+                    if hasUltraMember || speedDraft == "ultrafast" {
+                        Text("Ultrafast").tag("ultrafast")
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .tint(MagpieTheme.accent)
+            }
+
+            if !speedDraft.isEmpty && !members.isEmpty {
+                HStack {
+                    Text(String(localized: "保持标准速度的成员"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(MagpieTheme.textMuted)
+                    Spacer()
+                    Menu {
+                        ForEach(members, id: \.self) { m in
+                            let held = standardDraft.contains(m)
+                            Button {
+                                if held {
+                                    standardDraft.removeAll { $0 == m }
+                                } else {
+                                    standardDraft.append(m)
+                                }
+                            } label: {
+                                if held {
+                                    Label(m, systemImage: "checkmark")
+                                } else {
+                                    Text(m)
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(standardDraft.isEmpty ? String(localized: "无例外") : String(localized: "\(standardDraft.count) 个例外"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(MagpieTheme.accent)
+                    }
+                }
+            }
+        }
+    }
+
+    private var ruleOnlyPicker: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Menu {
+                ForEach(members, id: \.self) { member in
+                    Toggle(isOn: Binding(
+                        get: { ruleOnlyDraft.contains(member) },
+                        set: { enabled in
+                            if enabled { ruleOnlyDraft.insert(member) }
+                            else { ruleOnlyDraft.remove(member) }
+                        }
+                    )) { Text(verbatim: member) }
+                }
+            } label: {
+                HStack {
+                    Label("仅按规则", systemImage: "line.3.horizontal.decrease.circle")
+                    Spacer()
+                    Text("\(members.filter { ruleOnlyDraft.contains($0) }.count) / \(members.count)")
+                        .monospacedDigit()
+                    Image(systemName: "chevron.up.chevron.down")
+                }
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
+            }
+            Text("选中的模型只接收规则指定的请求，不参与普通故障转移。需要 Magpie 0.1.7819 或更高版本。")
+                .font(.caption2)
+                .foregroundStyle(MagpieTheme.textMuted)
+        }
+    }
+
+    private func buildCurrentDraft() -> GroupDraft {
+        let trimmedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let classifier = classifierDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredStandard = standardDraft.filter { members.contains($0) }
+        return GroupDraft(
+            id: slugifiedID.isEmpty ? "draft" : slugifiedID,
+            name: trimmedName,
+            listedAs: editing?.isAuto == true ? "" : listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            members: members,
+            routing: routingDraft,
+            affinity: affinityDraft,
+            unlists: unlistedDraft,
+            sink: sinkDraft,
+            speed: speedDraft,
+            standard: filteredStandard.isEmpty ? nil : filteredStandard,
+            ruleOnly: ruleOnlyDraft.isEmpty && editing?.ruleOnly == nil ? nil : members.filter { ruleOnlyDraft.contains($0) },
+            noReroute: affinityDraft == "strict" ? noRerouteDraft : false,
+            keys: editing?.keys,
+            accounts: editing?.accounts,
+            classifier: classifier.isEmpty ? nil : classifier,
+            classifierMore: classifierMoreDraft.isEmpty ? nil : classifierMoreDraft,
+            classifyPrompt: classifyPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : classifyPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            rules: JSONValue.parse(rulesDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+        )
+    }
+
+    private func schedulePlanPreview() {
+        planTask?.cancel()
+        guard let client = app.client else { return }
+        planTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            isLoadingPlan = true
+            let req = GroupSaveRequest.saving(draft: buildCurrentDraft(), editing: editing, from: fromID)
+            let res = await viewModel.planGroup(client: client, request: req)
+            guard !Task.isCancelled else { return }
+            planPreview = res
+            isLoadingPlan = false
+        }
+    }
+
+    private func insertPauseAmountRule() {
+        let targetMember = members.first ?? "provider/model"
+        let snippet: JSONValue = .object([
+            "use": .string(targetMember),
+            "pause": .bool(true),
+            "after": .object([
+                "tokens": .number(100_000_000),
+                "cacheReads": .bool(false),
+                "time": .object([
+                    "from": .string("08:30"),
+                    "to": .string("17:30")
+                ])
+            ])
+        ])
+        let trimmed = rulesDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            rulesDraft = JSONValue.array([snippet]).prettyText
+        } else if case .array(var existing) = JSONValue.parse(trimmed) {
+            existing.append(snippet)
+            rulesDraft = JSONValue.array(existing).prettyText
+        } else {
+            rulesError = String(localized: "现有规则不是合法 JSON 数组，无法自动插入。")
+            return
+        }
+        rulesError = nil
     }
 
     private func save() {
@@ -553,14 +991,20 @@ struct GroupEditView: View {
         isSaving = true
         let trimmedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let classifier = classifierDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredStandard = standardDraft.filter { members.contains($0) }
         let draft = GroupDraft(
             id: slugifiedID,
             name: trimmedName,
+            listedAs: editing?.isAuto == true ? "" : listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines),
             members: members,
             routing: routingDraft,
             affinity: affinityDraft,
             unlists: unlistedDraft,
             sink: sinkDraft,
+            speed: speedDraft,
+            standard: filteredStandard.isEmpty ? nil : filteredStandard,
+            ruleOnly: ruleOnlyDraft.isEmpty && editing?.ruleOnly == nil ? nil : members.filter { ruleOnlyDraft.contains($0) },
+            noReroute: affinityDraft == "strict" ? noRerouteDraft : false,
             keys: editing?.keys,
             accounts: editing?.accounts,
             classifier: classifier.isEmpty ? nil : classifier,
@@ -571,9 +1015,14 @@ struct GroupEditView: View {
             rules: rulesValue
         )
         Task {
-            let ok = await viewModel.save(client: client, draft: draft, from: fromID)
+            let ok = await viewModel.save(client: client, draft: draft, editing: editing, from: fromID)
             isSaving = false
-            if ok { dismiss() } else { saveError = viewModel.errorMessage ?? String(localized: "保存失败") }
+            if ok {
+                onSaved?(draft.id)
+                dismiss()
+            } else {
+                saveError = viewModel.errorMessage ?? String(localized: "保存失败")
+            }
         }
     }
 }
@@ -581,6 +1030,7 @@ struct GroupEditView: View {
 // MARK: - 成员选择器
 private struct GroupMemberPicker: View {
     let models: [GroupModelRefDTO]
+    let matchedIDs: Set<String>
     @Binding var selected: [String]
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
@@ -621,8 +1071,10 @@ private struct GroupMemberPicker: View {
                             .font(.caption)
                             .foregroundStyle(MagpieTheme.textSecondary)
                         Spacer()
-                        Button(String(localized: "清空")) { selected.removeAll() }
-                            .font(.caption.weight(.semibold))
+                        Button(String(localized: "清空")) {
+                            selected.removeAll { !matchedIDs.contains($0) }
+                        }
+                        .font(.caption.weight(.semibold))
                     }
                 }
 
@@ -630,15 +1082,26 @@ private struct GroupMemberPicker: View {
                     let group = grouped[groupIndex]
                     Section {
                         ForEach(group.items) { model in
+                            let isMatched = matchedIDs.contains(model.id)
                             Button {
-                                toggle(model.id)
+                                if !isMatched {
+                                    toggle(model.id)
+                                }
                             } label: {
                                 HStack(spacing: 10) {
                                     MagpieIconView(icon: model.icon ?? model.provider, name: model.providerName ?? model.provider ?? "model", size: 22, cornerRadius: 5)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(model.displayName)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(MagpieTheme.textPrimary)
+                                        HStack(spacing: 5) {
+                                            Text(model.displayName)
+                                                .font(.system(size: 13, weight: .medium))
+                                                .foregroundStyle(MagpieTheme.textPrimary)
+                                            if let kindLabel = model.kindLabel {
+                                                MagpieStatusChip(text: kindLabel, color: MagpieTheme.cyan)
+                                            }
+                                            if isMatched {
+                                                MagpieStatusChip(text: String(localized: "规则匹配"), color: MagpieTheme.purple)
+                                            }
+                                        }
                                         Text(model.id)
                                             .font(.system(size: 10, design: .monospaced))
                                             .foregroundStyle(MagpieTheme.textMuted)
@@ -646,7 +1109,7 @@ private struct GroupMemberPicker: View {
                                     Spacer()
                                     if selected.contains(model.id) {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(MagpieTheme.accent)
+                                            .foregroundStyle(isMatched ? MagpieTheme.purple : MagpieTheme.accent)
                                     } else {
                                         Image(systemName: "circle")
                                             .foregroundStyle(MagpieTheme.textMuted.opacity(0.5))

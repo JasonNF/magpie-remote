@@ -33,14 +33,18 @@ final class UsageViewModel {
 
     var usage: UsageDTO?
     var quotas: [QuotaItemDTO] = []
+    var spendCaps: [SpendCapCardDTO] = []
     var heatmap: UsageHeatmapDTO?
     var ledger: UsageLedgerDTO?
     var sessions: [SessionDTO] = []
     var context: UsageContextDTO?
     var tune: TuneStateDTO?
+    var archiveState: ArchiveStateDTO?
 
     var period = "today"
     var tab: UsageTab = .overview
+    /// 概览统计是否包含本地 Agent 会话调用（`via=all`），关闭表示仅统计经由 magpie 网关。
+    var viaAll = true
     var isLoading = false
     var isLedgerLoading = false
     var isHeatmapLoading = false
@@ -71,11 +75,15 @@ final class UsageViewModel {
         errorMessage = nil
         defer { isLoading = false }
         do {
+            var usageQuery = [
+                URLQueryItem(name: "period", value: period),
+                URLQueryItem(name: "tz", value: effectiveTimeZone)
+            ]
+            if viaAll {
+                usageQuery.append(URLQueryItem(name: "via", value: "all"))
+            }
             let usage: UsageDTO = try await client.send(
-                .get("/api/usage", query: [
-                    URLQueryItem(name: "period", value: period),
-                    URLQueryItem(name: "tz", value: effectiveTimeZone)
-                ]),
+                .get("/api/usage", query: usageQuery),
                 as: UsageDTO.self,
                 timeout: 60
             )
@@ -88,8 +96,31 @@ final class UsageViewModel {
         } catch {
             // 配额失败不覆盖主统计
         }
+        await loadSpendCaps(client: client)
         if resetLedger {
             await loadLedger(client: client, reset: true)
+        }
+    }
+
+    func loadSpendCaps(client: MagpieAPIClient) async {
+        if let cards = try? await client.send(.get("/api/usage/spendcaps"), as: [SpendCapCardDTO].self, timeout: 30) {
+            spendCaps = cards
+        }
+    }
+
+    func loadRecap(client: MagpieAPIClient, year: Int) async -> UsageRecapDTO? {
+        do {
+            return try await client.send(
+                .get("/api/usage/recap", query: [
+                    URLQueryItem(name: "year", value: "\(year)"),
+                    URLQueryItem(name: "tz", value: effectiveTimeZone)
+                ]),
+                as: UsageRecapDTO.self,
+                timeout: 60
+            )
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
         }
     }
 
@@ -116,6 +147,8 @@ final class UsageViewModel {
             if !ledgerProvider.isEmpty { query.append(URLQueryItem(name: "provider", value: ledgerProvider)) }
             if !ledgerAgent.isEmpty { query.append(URLQueryItem(name: "agent", value: ledgerAgent)) }
             if !ledgerPurpose.isEmpty { query.append(URLQueryItem(name: "purpose", value: ledgerPurpose)) }
+            if !ledgerComputer.isEmpty { query.append(URLQueryItem(name: "computer", value: ledgerComputer)) }
+            if !ledgerLabel.isEmpty { query.append(URLQueryItem(name: "label", value: ledgerLabel)) }
 
             let response: UsageLedgerDTO = try await client.send(
                 .get("/api/usage/requests", query: query),
@@ -151,6 +184,8 @@ final class UsageViewModel {
             if !ledgerProvider.isEmpty { query.append(URLQueryItem(name: "provider", value: ledgerProvider)) }
             if !ledgerAgent.isEmpty { query.append(URLQueryItem(name: "agent", value: ledgerAgent)) }
             if !ledgerPurpose.isEmpty { query.append(URLQueryItem(name: "purpose", value: ledgerPurpose)) }
+            if !ledgerComputer.isEmpty { query.append(URLQueryItem(name: "computer", value: ledgerComputer)) }
+            if !ledgerLabel.isEmpty { query.append(URLQueryItem(name: "label", value: ledgerLabel)) }
             heatmap = try await client.send(
                 .get("/api/usage/heatmap", query: query),
                 as: UsageHeatmapDTO.self,
@@ -158,6 +193,46 @@ final class UsageViewModel {
             )
         } catch {
             // 热力图失败不覆盖其他数据
+        }
+    }
+
+    var ledgerComputer = ""
+    var ledgerLabel = ""
+
+    /// 请求账本直接跳转到指定页（1-indexed，`3467bc9`）。
+    func loadLedgerPage(client: MagpieAPIClient, page: Int) async {
+        let clampedPage = max(1, page)
+        ledgerOffset = (clampedPage - 1) * pageSize
+        isLedgerLoading = true
+        defer { isLedgerLoading = false }
+        do {
+            var query = [
+                URLQueryItem(name: "period", value: period),
+                URLQueryItem(name: "offset", value: "\(ledgerOffset)"),
+                URLQueryItem(name: "limit", value: "\(pageSize)"),
+                URLQueryItem(name: "tz", value: effectiveTimeZone)
+            ]
+            let q = ledgerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty { query.append(URLQueryItem(name: "q", value: q)) }
+            if ledgerFailedOnly { query.append(URLQueryItem(name: "failed", value: "1")) }
+            if ledgerRetriedOnly { query.append(URLQueryItem(name: "retried", value: "1")) }
+            if !ledgerProvider.isEmpty { query.append(URLQueryItem(name: "provider", value: ledgerProvider)) }
+            if !ledgerAgent.isEmpty { query.append(URLQueryItem(name: "agent", value: ledgerAgent)) }
+            if !ledgerPurpose.isEmpty { query.append(URLQueryItem(name: "purpose", value: ledgerPurpose)) }
+            if !ledgerComputer.isEmpty { query.append(URLQueryItem(name: "computer", value: ledgerComputer)) }
+            if !ledgerLabel.isEmpty { query.append(URLQueryItem(name: "label", value: ledgerLabel)) }
+            let response: UsageLedgerDTO = try await client.send(
+                .get("/api/usage/requests", query: query),
+                as: UsageLedgerDTO.self,
+                timeout: 60
+            )
+            self.ledger = response
+            let rows = response.rows ?? []
+            ledgerTotal = response.total ?? ledgerTotal
+            ledgerOffset = (clampedPage - 1) * pageSize + rows.count
+            ledgerHasMore = rows.count >= pageSize && ledgerOffset < ledgerTotal
+        } catch {
+            errorMessage = APIError.message(for: error)
         }
     }
 
@@ -234,7 +309,7 @@ final class UsageViewModel {
             MagpieHaptics.success()
             return true
         } catch {
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = APIError.message(for: error)
             return false
         }
     }
@@ -267,7 +342,7 @@ final class UsageViewModel {
                 )
                 allResults.append(contentsOf: res.results)
             } catch {
-                let msg = (error as? APIError)?.errorDescription ?? error.localizedDescription
+                guard let msg = APIError.message(for: error) else { return }
                 requestErrors.append("\(agent): \(msg)")
             }
         }
@@ -368,7 +443,7 @@ final class UsageViewModel {
             MagpieHaptics.success()
             return res
         } catch {
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = APIError.message(for: error)
             return nil
         }
     }
@@ -596,6 +671,69 @@ final class UsageViewModel {
         sessions.reduce(0) { $0 + $1.effectiveCost }
     }
 
+    /// 保存订阅额度卡片的展示顺序（官方 `POST /api/usage/arrange`，按 `provider` 标识排序）。
+    func arrangeQuotas(client: MagpieAPIClient, order: [String]) async -> SettingsDTO? {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        do {
+            struct Body: Encodable { let order: [String] }
+            let data = try await client.sendData(
+                try Endpoint.post("/api/usage/arrange", body: Body(order: order))
+            )
+            let updated = try JSONDecoder().decode(SettingsDTO.self, from: data)
+            MagpieHaptics.success()
+            return updated
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    /// 按服务端 `usageOrder`（以 `provider` 为键）重排配额卡片，同提供方多账号保持相对顺序，未列出的追加在末尾。
+    nonisolated static func orderedQuotas(_ quotas: [QuotaItemDTO], by usageOrder: [String]?) -> [QuotaItemDTO] {
+        guard let usageOrder, !usageOrder.isEmpty, quotas.count > 1 else { return quotas }
+        var buckets: [String: [QuotaItemDTO]] = [:]
+        var originalProviders: [String] = []
+        for item in quotas {
+            if buckets[item.provider] == nil {
+                originalProviders.append(item.provider)
+            }
+            buckets[item.provider, default: []].append(item)
+        }
+        var seen = Set<String>()
+        var out: [QuotaItemDTO] = []
+        for provider in usageOrder where seen.insert(provider).inserted {
+            if let list = buckets[provider] {
+                out.append(contentsOf: list)
+            }
+        }
+        for provider in originalProviders where seen.insert(provider).inserted {
+            if let list = buckets[provider] {
+                out.append(contentsOf: list)
+            }
+        }
+        return out
+    }
+
+    /// 汇总去重后的提供方条目（保持当前展示顺序），供额度卡片排序面板使用。
+    nonisolated static func uniqueQuotaProviders(_ quotas: [QuotaItemDTO]) -> [(provider: String, sample: QuotaItemDTO, count: Int)] {
+        var counts: [String: Int] = [:]
+        var samples: [String: QuotaItemDTO] = [:]
+        var order: [String] = []
+        for item in quotas {
+            if samples[item.provider] == nil {
+                samples[item.provider] = item
+                order.append(item.provider)
+            }
+            counts[item.provider, default: 0] += 1
+        }
+        return order.compactMap { provider in
+            guard let sample = samples[provider] else { return nil }
+            return (provider: provider, sample: sample, count: counts[provider] ?? 1)
+        }
+    }
+
     var periodTitle: String {
         switch period {
         case "today": return String(localized: "今天")
@@ -604,6 +742,275 @@ final class UsageViewModel {
         case "30d": return String(localized: "30 天")
         case "all": return String(localized: "全部")
         default: return period
+        }
+    }
+
+    /// 切换请求报文归档开关（`POST /api/settings/archive`）。
+    func toggleArchive(client: MagpieAPIClient, on: Bool) async -> ArchiveStateDTO? {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        do {
+            struct Body: Encodable { let On: Bool }
+            let state = try await client.send(
+                try Endpoint.post("/api/settings/archive", body: Body(On: on)),
+                as: ArchiveStateDTO.self
+            )
+            self.archiveState = state
+            MagpieHaptics.success()
+            return state
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    /// 获取单个会话的上下文明细（`GET /api/context/session`）。
+    func fetchSessionContext(client: MagpieAPIClient, agent: String, id: String) async -> JSONValue? {
+        struct Res: Decodable { var session: JSONValue? }
+        let res = try? await client.send(
+            .get("/api/context/session", query: [
+                URLQueryItem(name: "agent", value: agent),
+                URLQueryItem(name: "id", value: id)
+            ]),
+            as: Res.self,
+            timeout: 30
+        )
+        return res?.session
+    }
+
+    // MARK: - 上游同步：MCP 用量 / 配额历史 / 每日签到 / Codex 重置 / 请求正文 / 已删提供方归并 / 快速定价
+
+    func loadMCPUsage(client: MagpieAPIClient, period: String = "7d") async -> JSONValue? {
+        try? await client.send(
+            .get("/api/usage/mcp", query: [URLQueryItem(name: "period", value: period)]),
+            as: JSONValue.self,
+            timeout: 30
+        )
+    }
+
+    func loadQuotaHistory(client: MagpieAPIClient, days: Int = 7) async -> [QuotaHistoryDTO] {
+        (try? await client.send(
+            .get("/api/usage/quotas/history", query: [URLQueryItem(name: "days", value: "\(days)")]),
+            as: [QuotaHistoryDTO].self,
+            timeout: 30
+        )) ?? []
+    }
+
+    func loadOffCheckins(client: MagpieAPIClient) async -> [QuotaItemDTO] {
+        (try? await client.send(.get("/api/usage/checkins/off"), as: [QuotaItemDTO].self, timeout: 30)) ?? []
+    }
+
+    func triggerVendorCheckin(client: MagpieAPIClient, vendor: String, provider: String? = nil) async -> [CheckinResultItemDTO]? {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        do {
+            let endpoint: Endpoint
+            if let provider, !provider.isEmpty {
+                struct Body: Encodable { let Provider: String }
+                endpoint = try Endpoint.post("/api/usage/\(vendor)-checkin", body: Body(Provider: provider))
+            } else {
+                endpoint = Endpoint.post("/api/usage/\(vendor)-checkin")
+            }
+            let res: [CheckinResultItemDTO] = try await client.send(endpoint, as: [CheckinResultItemDTO].self, timeout: 60)
+            MagpieHaptics.success()
+            return res
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    func spendCodexReset(client: MagpieAPIClient, provider: String, user: String, credit: String = "") async -> String? {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        struct Body: Encodable { let Provider: String; let User: String; let Credit: String }
+        do {
+            let data = try await client.sendData(
+                try Endpoint.post("/api/usage/codex-reset", body: Body(Provider: provider, User: user, Credit: credit)),
+                timeout: 60
+            )
+            await refreshQuota(client: client, provider: provider)
+            MagpieHaptics.success()
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let msg = obj["message"] as? String, !msg.isEmpty {
+                return msg
+            }
+            return String(localized: "已成功消耗一次 Codex 重置额度")
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    func fetchRequestContent(
+        client: MagpieAPIClient,
+        agent: String,
+        session: String,
+        from: String,
+        to: String
+    ) async -> JSONValue? {
+        var query = [
+            URLQueryItem(name: "agent", value: agent),
+            URLQueryItem(name: "session", value: session),
+            URLQueryItem(name: "from", value: from)
+        ]
+        if !to.isEmpty {
+            query.append(URLQueryItem(name: "to", value: to))
+        }
+        return try? await client.send(.get("/api/usage/requests/content", query: query), as: JSONValue.self, timeout: 30)
+    }
+
+    struct DeletedMergeTargetDTO: Codable, Sendable, Identifiable, Hashable {
+        var id: String
+        var name: String
+        var icon: String?
+    }
+
+    func loadDeletedMergeTargets(client: MagpieAPIClient) async -> [DeletedMergeTargetDTO] {
+        (try? await client.send(.get("/api/usage/deleted/into"), as: [DeletedMergeTargetDTO].self)) ?? []
+    }
+
+    func updateDeletedProviderUsage(client: MagpieAPIClient, id: String, into: String?, name: String?) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        var body: [String: Any] = ["id": id]
+        if let into { body["into"] = into }
+        if let name { body["name"] = name }
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+        do {
+            _ = try await client.sendData(Endpoint(path: "/api/usage/deleted", method: .post, body: data))
+            await load(client: client)
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    func saveQuickModelPrice(
+        client: MagpieAPIClient,
+        model: String,
+        input: Double,
+        output: Double,
+        cacheRead: Double,
+        cacheWrite: Double
+    ) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        struct Body: Encodable {
+            let model: String
+            let price: ModelPriceSpecDTO
+        }
+        let spec = ModelPriceSpecDTO(
+            input: input,
+            output: output,
+            cacheRead: cacheRead,
+            cacheWrite: cacheWrite,
+            cacheWrite1h: nil
+        )
+        do {
+            _ = try await client.sendData(try Endpoint.post("/api/model-price", body: Body(model: model, price: spec)))
+            await load(client: client)
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    /// 为未知调用方设置或清除自定义展示名称与图标（`POST /api/usage/arrange` 带 `look`，a6dc8abd）。
+    func setClientLook(
+        client: MagpieAPIClient,
+        app: AppModel,
+        clientKey: String,
+        name: String,
+        icon: String = ""
+    ) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        struct LookPayload: Encodable {
+            let client: String
+            let name: String
+            let icon: String
+        }
+        struct Body: Encodable {
+            let look: LookPayload
+        }
+        do {
+            let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+            let updated: SettingsDTO = try await client.send(
+                .post("/api/usage/arrange", body: Body(look: LookPayload(client: clientKey, name: trimmed, icon: icon))),
+                as: SettingsDTO.self
+            )
+            app.syncSettings(updated)
+            await load(client: client, resetLedger: true)
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    func fetchModelPrice(client: MagpieAPIClient, model: String) async -> ModelPriceResponseDTO? {
+        try? await client.send(
+            .get("/api/model-price", query: [URLQueryItem(name: "model", value: model)]),
+            as: ModelPriceResponseDTO.self
+        )
+    }
+
+    func fetchModelPriceKnownModels(client: MagpieAPIClient) async -> [ModelPriceLikeDTO] {
+        (try? await client.send(.get("/api/model-price/models"), as: [ModelPriceLikeDTO].self)) ?? []
+    }
+
+    func saveModelPriceLike(client: MagpieAPIClient, model: String, like: String) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        struct Body: Encodable {
+            let model: String
+            let like: String
+        }
+        do {
+            _ = try await client.sendData(try Endpoint.post("/api/model-price", body: Body(model: model, like: like)))
+            await load(client: client)
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    func resetModelPrice(client: MagpieAPIClient, model: String) async -> Bool {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        struct Body: Encodable {
+            let model: String
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(model, forKey: .model)
+                try c.encodeNil(forKey: .price)
+            }
+            enum CodingKeys: String, CodingKey { case model, price }
+        }
+        do {
+            _ = try await client.sendData(try Endpoint.post("/api/model-price", body: Body(model: model)))
+            await load(client: client)
+            MagpieHaptics.success()
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
         }
     }
 }

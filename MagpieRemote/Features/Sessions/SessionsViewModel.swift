@@ -5,6 +5,7 @@ import Observation
 @MainActor
 final class SessionsViewModel {
     var sessions: [SessionDTO] = []
+    var stats: SessionsStatsResponseDTO?
     var saidHits: [SessionSaidHitDTO] = []
     var saidIndexed: Int?
     var saidTotal: Int?
@@ -23,15 +24,28 @@ final class SessionsViewModel {
             errorMessage = nil
         } catch where APIError.isCancellation(error) {
             // 被取消不是失败：保留现有列表和提示
+            return
         } catch {
             errorMessage = APIError.message(for: error)
         }
+        Task { await loadStats(client: client, days: 30) }
     }
 
     /// 会话列表有 1.5 MB 左右，远程网络下要好几秒。下拉刷新或页面切走时 SwiftUI 会取消
     /// 调用方的任务，请求跟着作废，下次还得重下。这里放到独立任务里跑完，只是不再等它。
     func loadToCompletion(client: MagpieAPIClient) async {
         await Task { await self.load(client: client) }.value
+    }
+
+    /// 获取近 N 天会话统计概览（`GET /api/sessions/stats`）。
+    func loadStats(client: MagpieAPIClient, days: Int = 30) async {
+        if let res = try? await client.send(
+            .get("/api/sessions/stats", query: [URLQueryItem(name: "days", value: "\(days)")]),
+            as: SessionsStatsResponseDTO.self,
+            timeout: 30
+        ) {
+            self.stats = res
+        }
     }
 
     /// 跨全部 Agent 的对话全文检索（upstream `GET /api/sessions/said`）。
@@ -60,6 +74,7 @@ final class SessionsViewModel {
                 as: SessionSaidResponseDTO.self,
                 timeout: 30
             )
+            guard !Task.isCancelled else { return }
             saidHits = res.hits
             saidIndexed = res.indexed
             saidTotal = res.total
@@ -156,6 +171,18 @@ final class SessionsViewModel {
                 query.append(URLQueryItem(name: "only", value: "said"))
             }
             let data = try await client.sendData(.get("/api/sessions/markdown", query: query))
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
+        }
+    }
+
+    /// 读取上下文请求条目的完整纯文本（`GET /api/context/text`）。
+    func fetchContextText(client: MagpieAPIClient, id: String) async -> String? {
+        do {
+            let data = try await client.sendData(
+                .get("/api/context/text", query: [URLQueryItem(name: "id", value: id)])
+            )
             return String(data: data, encoding: .utf8)
         } catch {
             return nil

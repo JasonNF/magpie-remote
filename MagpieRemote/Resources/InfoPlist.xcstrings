@@ -28,6 +28,12 @@
     "NSLocalNetworkUsageDescription" : {
       "comment" : "Permission prompt shown when the app first accesses the local network to reach a magpie gateway.",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Magpie Remote benötigt Zugriff auf das lokale Netzwerk, um dein magpie-Gateway zu erreichen und deine Modelle und Konten zu verwalten."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -40,10 +46,22 @@
             "value" : "Magpie Remote は、ローカルネットワーク上の magpie ゲートウェイにアクセスしてモデルとアカウントを管理するために使用します。"
           }
         },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Magpie Remote는 모델과 계정을 관리하기 위해 로컬 네트워크의 magpie 게이트웨이에 접근해야 합니다."
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Magpie Remote 需要访问本地网络上的 magpie 网关以管理你的模型与账号。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Magpie Remote 需要存取區域網路上的 magpie 閘道，以管理你的模型與帳號。"
           }
         }
       }

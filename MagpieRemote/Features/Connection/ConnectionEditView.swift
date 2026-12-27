@@ -191,7 +191,7 @@ struct ConnectionEditView: View {
                 .font(.subheadline)
                 .foregroundStyle(.primary)
             Spacer()
-            Button(String(localized: isSet ? "重新导入" : "导入")) {
+            Button(isSet ? String(localized: "重新导入") : String(localized: "导入")) {
                 importing = kind
             }
             .buttonStyle(.borderless)

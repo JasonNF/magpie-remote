@@ -7,20 +7,31 @@ struct GatewayView: View {
     @Environment(AppModel.self) private var app
     @State private var viewModel = GatewayViewModel()
     @State private var searchText = ""
-    @State private var showCreateSheet = false
+    @State private var activeModal: ActiveModal?
     @State private var newKeyName = ""
     @State private var newKeyIsAdmin = false
     @State private var newKeyIsReadOnly = false
     @State private var isCreating = false
     @State private var secretReveal: SecretReveal?
     @State private var limitTarget: GatewayLimitTarget?
-    @State private var showingAccountGroups = false
+    @State private var mcpTargetKeyID: String?
+    @State private var aliasesTargetKeyID: String?
+    @State private var effortsTargetKeyID: String?
+    @State private var skydiveTargetKeyID: String?
     @State private var selectedCall: GatewayCallDTO?
     @State private var connectFlavor = "openai"
     @State private var connectModel = ""
     @State private var connectExpanded = true
-    @State private var showingAllModels = false
     @State private var isCopiedSnippet = false
+
+    private enum ActiveModal: String, Identifiable {
+        case createKey
+        case accountGroups
+        case allModels
+        case reorderKeys
+
+        var id: String { rawValue }
+    }
 
     private var filteredKeys: [GatewayKeyDTO] {
         if searchText.isEmpty { return viewModel.keys }
@@ -50,17 +61,33 @@ struct GatewayView: View {
                     modelsCard
                     callsCard
 
-                    MagpieSectionLabel(
-                        title: String(localized: "网关密钥"),
-                        detail: "\(viewModel.keys.count)"
-                    )
+                    HStack(spacing: 8) {
+                        MagpieSectionLabel(
+                            title: String(localized: "网关密钥"),
+                            detail: "\(viewModel.keys.count)"
+                        )
+                        Spacer(minLength: 4)
+                        if viewModel.keys.count >= 2 {
+                            Button {
+                                activeModal = .reorderKeys
+                            } label: {
+                                Label(String(localized: "调整顺序"), systemImage: "arrow.up.arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(MagpieTheme.accentSoft, in: Capsule())
+                                    .foregroundStyle(MagpieTheme.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
 
                     if filteredKeys.isEmpty {
                         emptyState
                     } else {
                         LazyVStack(spacing: 10) {
                             ForEach(filteredKeys) { key in
-                                GatewayKeyCard(key: key, currency: app.currency, onToggle: { turnOn in
+                                GatewayKeyCard(key: key, currency: app.currency, usageHidden: viewModel.usageHidden, showSkydiveMenu: app.state?.settings?.skydive == true || (key.skydiveMinutes ?? 0) > 0, onToggle: { turnOn in
                                     if let client = app.client {
                                         Task { await viewModel.toggle(client: client, id: key.id, turnOn: turnOn) }
                                     }
@@ -78,6 +105,18 @@ struct GatewayView: View {
                                     if let client = app.client {
                                         Task { _ = await viewModel.setMemory(client: client, keyID: key.id, memory: allow) }
                                     }
+                                }, onUsage: { allow in
+                                    if let client = app.client {
+                                        Task { _ = await viewModel.setUsage(client: client, keyID: key.id, usage: allow) }
+                                    }
+                                }, onMCP: {
+                                    mcpTargetKeyID = key.id
+                                }, onAliases: {
+                                    aliasesTargetKeyID = key.id
+                                }, onEfforts: {
+                                    effortsTargetKeyID = key.id
+                                }, onSkydive: {
+                                    skydiveTargetKeyID = key.id
                                 }, onDelete: {
                                     if let client = app.client {
                                         Task { _ = await viewModel.delete(client: client, id: key.id) }
@@ -93,13 +132,13 @@ struct GatewayView: View {
                 .magpieReadableContent()
             }
             .magpiePageBackground()
-            .searchable(text: $searchText, prompt: String(localized: "搜索网关密钥…"))
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索网关密钥…"))
             .navigationTitle(String(localized: "网关"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        showCreateSheet = true
+                        activeModal = .createKey
                     } label: {
                         Image(systemName: "plus")
                             .font(.body.weight(.semibold))
@@ -115,21 +154,38 @@ struct GatewayView: View {
                             Label(String(localized: "刷新"), systemImage: "arrow.clockwise")
                         }
 
+                        if viewModel.keys.count >= 2 {
+                            Button {
+                                activeModal = .reorderKeys
+                            } label: {
+                                Label(String(localized: "调整密钥顺序…"), systemImage: "arrow.up.arrow.down")
+                            }
+                        }
+
                         Button {
-                            showingAccountGroups = true
+                            activeModal = .accountGroups
                         } label: {
                             Label(String(localized: "账户组"), systemImage: "person.2.fill")
+                        }
+
+                        Button {
+                            if let client = app.client {
+                                let next = !viewModel.usageHidden
+                                Task { await viewModel.setUsageHidden(client: client, hidden: next) }
+                            }
+                        } label: {
+                            Label(
+                                viewModel.usageHidden ? String(localized: "显示密钥用量") : String(localized: "隐藏密钥用量"),
+                                systemImage: viewModel.usageHidden ? "eye" : "eye.slash"
+                            )
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
                 }
             }
-            .sheet(isPresented: $showingAccountGroups) {
-                GatewayAccountGroupsSheet(viewModel: viewModel)
-            }
-            .sheet(isPresented: $showCreateSheet) {
-                createKeySheet
+            .sheet(item: $activeModal) { modal in
+                modalSheetContent(modal)
             }
             .sheet(item: $secretReveal) { reveal in
                 SecretRevealSheet(reveal: reveal)
@@ -141,6 +197,54 @@ struct GatewayView: View {
                     viewModel: viewModel,
                     models: viewModel.models
                 )
+            }
+            .sheet(isPresented: Binding(
+                get: { mcpTargetKeyID != nil },
+                set: { if !$0 { mcpTargetKeyID = nil } }
+            )) {
+                if let keyID = mcpTargetKeyID {
+                    GatewayKeyMCPPickerSheet(keyID: keyID, viewModel: viewModel)
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { aliasesTargetKeyID != nil },
+                set: { if !$0 { aliasesTargetKeyID = nil } }
+            )) {
+                if let keyID = aliasesTargetKeyID {
+                    GatewayKeyAliasesSheet(keyID: keyID, viewModel: viewModel)
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { effortsTargetKeyID != nil },
+                set: { if !$0 { effortsTargetKeyID = nil } }
+            )) {
+                if let keyID = effortsTargetKeyID,
+                   let target = viewModel.keys.first(where: { $0.id == keyID }) {
+                    GatewayKeyEffortsSheet(
+                        keyName: target.displayName,
+                        initialMin: target.effortMin ?? "",
+                        initialMax: target.effortMax ?? ""
+                    ) { minVal, maxVal in
+                        guard let client = app.client else { return false }
+                        return await viewModel.setEfforts(client: client, keyID: keyID, effortMin: minVal, effortMax: maxVal)
+                    }
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { skydiveTargetKeyID != nil },
+                set: { if !$0 { skydiveTargetKeyID = nil } }
+            )) {
+                if let keyID = skydiveTargetKeyID,
+                   let target = viewModel.keys.first(where: { $0.id == keyID }) {
+                    GatewayKeySkydiveSheet(
+                        keyName: target.displayName,
+                        initialMinutes: target.skydiveMinutes ?? 0,
+                        usedMinutes: target.skydiveUsed
+                    ) { minutes in
+                        guard let client = app.client else { return false }
+                        return await viewModel.setSkydiveMinutes(client: client, keyID: keyID, minutes: minutes)
+                    }
+                }
             }
             .overlay {
                 if viewModel.isLoading && viewModel.keys.isEmpty {
@@ -163,8 +267,47 @@ struct GatewayView: View {
                     return await viewModel.loadCall(client: client, id: call.id)
                 }
             }
-            .sheet(isPresented: $showingAllModels) {
-                GatewayModelsSheet(models: viewModel.models, viewModel: viewModel)
+        }
+    }
+
+    @ViewBuilder
+    private func modalSheetContent(_ modal: ActiveModal) -> some View {
+        switch modal {
+        case .createKey:
+            createKeySheet
+        case .accountGroups:
+            GatewayAccountGroupsSheet(viewModel: viewModel)
+        case .allModels:
+            GatewayModelsSheet(models: viewModel.models, viewModel: viewModel)
+        case .reorderKeys:
+            MagpieOrderSheet(
+                title: String(localized: "网关密钥顺序"),
+                footerText: String(localized: "按住右侧手柄拖动调整网关密钥顺序，网关页与请求筛选器会按此顺序展示。"),
+                items: viewModel.keys.map { key in
+                    var badges: [MagpieOrderItem.Badge] = []
+                    if key.isAdmin {
+                        badges.append(.init(text: "ADMIN", tone: .purple))
+                    }
+                    if key.isReadOnly {
+                        badges.append(.init(text: String(localized: "只读"), tone: .cyan))
+                    }
+                    if key.isOff {
+                        badges.append(.init(text: String(localized: "已停用"), tone: .amber))
+                    }
+                    return MagpieOrderItem(
+                        id: key.id,
+                        title: key.displayName,
+                        subtitle: key.masked ?? key.id,
+                        systemIcon: "key.fill",
+                        systemIconTone: key.isOff ? .muted : .accent,
+                        badges: badges,
+                        isDimmed: key.isOff
+                    )
+                }
+            ) { order in
+                guard let client = app.client else { return String(localized: "未连接到服务器") }
+                let ok = await viewModel.reorderKeys(client: client, orderedIDs: order)
+                return ok ? nil : (viewModel.errorMessage ?? String(localized: "保存顺序失败"))
             }
         }
     }
@@ -295,6 +438,85 @@ struct GatewayView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Divider().background(MagpieTheme.borderSubtle)
+
+            HStack(spacing: 8) {
+                Button {
+                    guard let client = app.client else { return }
+                    Task { _ = await viewModel.restartGateway(client: client) }
+                } label: {
+                    Label(String(localized: "重启网关"), systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isOperating)
+
+                Button {
+                    guard let client = app.client else { return }
+                    Task { _ = await viewModel.takeOverGateway(client: client) }
+                } label: {
+                    Label(String(localized: "接管端口"), systemImage: "arrow.triangle.swap")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isOperating)
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    ForEach([("", String(localized: "自动模式")), ("on", String(localized: "仅网关模式")), ("off", String(localized: "完整模式"))], id: \.0) { value, title in
+                        Button {
+                            guard let client = app.client else { return }
+                            Task {
+                                if await viewModel.setGatewayMode(client: client, mode: value) {
+                                    await app.refresh()
+                                }
+                            }
+                        } label: {
+                            if (app.state?.settings?.gatewayMode ?? viewModel.gatewayMode) == value {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        {
+                            switch app.state?.settings?.gatewayMode ?? viewModel.gatewayMode {
+                            case "on": return String(localized: "仅网关")
+                            case "off": return String(localized: "完整")
+                            default: return String(localized: "自动")
+                            }
+                        }(),
+                        systemImage: "slider.horizontal.3"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .disabled(viewModel.isOperating)
+            }
+
+            if let fixNotice = viewModel.gatewayFixNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(MagpieTheme.accent)
+                    Text(fixNotice)
+                        .font(.caption2)
+                        .foregroundStyle(MagpieTheme.textSecondary)
+                    Spacer(minLength: 0)
+                    Button {
+                        viewModel.gatewayFixNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .magpieCard()
@@ -464,7 +686,7 @@ struct GatewayView: View {
                 Spacer()
                 if viewModel.models.count > 0 {
                     Button(String(localized: "全部")) {
-                        showingAllModels = true
+                        activeModal = .allModels
                     }
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.plain)
@@ -653,7 +875,7 @@ struct GatewayView: View {
                 .multilineTextAlignment(.center)
 
             Button {
-                showCreateSheet = true
+                activeModal = .createKey
             } label: {
                 Text(String(localized: "创建网关密钥"))
                     .font(.subheadline.weight(.semibold))
@@ -691,7 +913,7 @@ struct GatewayView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "取消")) { showCreateSheet = false }
+                    Button(String(localized: "取消")) { activeModal = nil }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(String(localized: "创建")) {
@@ -716,7 +938,7 @@ struct GatewayView: View {
                 admin: admin,
                 readOnly: newKeyIsReadOnly
             )
-            showCreateSheet = false
+            activeModal = nil
             if let secret {
                 secretReveal = SecretReveal(name: newKeyName, secret: secret)
             }
@@ -1392,13 +1614,35 @@ private struct GatewayLimitModelsPicker: View {
 private struct GatewayKeyCard: View {
     let key: GatewayKeyDTO
     var currency: MagpieCurrency = .usd
+    var usageHidden: Bool = false
+    var showSkydiveMenu: Bool = false
     let onToggle: (Bool) -> Void
     let onCopy: () -> Void
     let onRotate: () -> Void
     let onLimit: () -> Void
     let onRouting: (String) -> Void
     let onMemory: (Bool) -> Void
+    let onUsage: (Bool) -> Void
+    let onMCP: () -> Void
+    let onAliases: () -> Void
+    let onEfforts: () -> Void
+    let onSkydive: () -> Void
     let onDelete: () -> Void
+
+    private var effortBadgeText: String? {
+        let minVal = key.effortMin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let maxVal = key.effortMax?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if minVal.isEmpty && maxVal.isEmpty { return nil }
+        if !minVal.isEmpty && !maxVal.isEmpty {
+            return minVal == maxVal
+                ? String(localized: "推理强度：\(minVal)")
+                : String(localized: "推理强度：\(minVal)–\(maxVal)")
+        }
+        if !minVal.isEmpty {
+            return String(localized: "推理强度：最低 \(minVal)")
+        }
+        return String(localized: "推理强度：最高 \(maxVal)")
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1453,6 +1697,33 @@ private struct GatewayKeyCard: View {
                             .foregroundStyle(MagpieTheme.cyan)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
+                    if key.usage == true {
+                        Text("USAGE")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(MagpieTheme.purple.opacity(0.15))
+                            .foregroundStyle(MagpieTheme.purple)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    if let lib = key.library, !lib.isEmpty {
+                        Text("LIBRARY")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(MagpieTheme.green.opacity(0.15))
+                            .foregroundStyle(MagpieTheme.green)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    if key.noQueue == true {
+                        Text("NO QUEUE")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(MagpieTheme.amberSoft)
+                            .foregroundStyle(MagpieTheme.amber)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
                 }
 
                 if let routing = key.routing, !routing.isEmpty {
@@ -1467,45 +1738,118 @@ private struct GatewayKeyCard: View {
                         .foregroundStyle(MagpieTheme.textMuted)
                 }
 
-                Button(action: onLimit) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "gauge.with.dots.needle.33percent")
-                            .font(.system(size: 8))
-                        if key.limits.isEmpty {
-                            Text(String(localized: "限额"))
+                if !usageHidden, let spend = key.spend {
+                    let todayCost = spend.today?.cost ?? 0
+                    let monthCost = spend.month?.cost ?? 0
+                    let totalCost = spend.total?.cost ?? 0
+                    if todayCost > 0 || monthCost > 0 || totalCost > 0 {
+                        HStack(spacing: 6) {
+                            Text(String(localized: "今日 \(currency.formatSummary(todayCost))"))
+                            Text("·")
+                            Text(String(localized: "本月 \(currency.formatSummary(monthCost))"))
+                            Text("·")
+                            Text(String(localized: "累计 \(currency.formatSummary(totalCost))"))
+                        }
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(MagpieTheme.green)
+                        .lineLimit(1)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Button(action: onLimit) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "gauge.with.dots.needle.33percent")
+                                .font(.system(size: 8))
+                            if key.limits.isEmpty {
+                                Text(String(localized: "限额"))
+                                    .font(.system(size: 9, weight: .medium))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(MagpieTheme.pill)
+                                    .clipShape(Capsule())
+                            } else {
+                                let index = key.bindingLimitIndex
+                                if key.limits.indices.contains(index) {
+                                    let limit = key.limits[index]
+                                    let usage = key.limitUsages.indices.contains(index) ? key.limitUsages[index] : nil
+                                    Text("\(limit.periodName) \(usage?.compactDescription(in: currency) ?? limit.capDescription(in: currency))")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(usage?.isSpent == true ? MagpieTheme.red : MagpieTheme.textMuted)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(MagpieTheme.pill)
+                                        .clipShape(Capsule())
+                                }
+                                if key.limits.count > 1 {
+                                    Text("+\(key.limits.count - 1)")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(MagpieTheme.textMuted)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(MagpieTheme.pill)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        .foregroundStyle(MagpieTheme.textMuted)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if let mcp = key.mcp, !mcp.isEmpty {
+                        Button(action: onMCP) {
+                            Text(mcp == ["-"] ? String(localized: "MCP 禁用") : String(localized: "MCP \(mcp.count) 项"))
                                 .font(.system(size: 9, weight: .medium))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(MagpieTheme.pill)
+                                .background(mcp == ["-"] ? MagpieTheme.amberSoft : MagpieTheme.cyan.opacity(0.14))
+                                .foregroundStyle(mcp == ["-"] ? MagpieTheme.amber : MagpieTheme.cyan)
                                 .clipShape(Capsule())
-                        } else {
-                            let index = key.bindingLimitIndex
-                            if key.limits.indices.contains(index) {
-                                let limit = key.limits[index]
-                                let usage = key.limitUsages.indices.contains(index) ? key.limitUsages[index] : nil
-                                Text("\(limit.periodName) \(usage?.compactDescription(in: currency) ?? limit.capDescription(in: currency))")
-                                    .font(.system(size: 9, weight: .medium))
-                                    .foregroundStyle(usage?.isSpent == true ? MagpieTheme.red : MagpieTheme.textMuted)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(MagpieTheme.pill)
-                                    .clipShape(Capsule())
-                            }
-                            if key.limits.count > 1 {
-                                Text("+\(key.limits.count - 1)")
-                                    .font(.system(size: 9, weight: .medium))
-                                    .foregroundStyle(MagpieTheme.textMuted)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(MagpieTheme.pill)
-                                    .clipShape(Capsule())
-                            }
                         }
+                        .buttonStyle(.plain)
                     }
-                    .foregroundStyle(MagpieTheme.textMuted)
-                    .contentShape(Rectangle())
+
+                    if let aliases = key.aliases, !aliases.isEmpty {
+                        Button(action: onAliases) {
+                            Text(String(localized: "别名 \(aliases.count)"))
+                                .font(.system(size: 9, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(MagpieTheme.purple.opacity(0.14))
+                                .foregroundStyle(MagpieTheme.purple)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let effortBadgeText {
+                        Button(action: onEfforts) {
+                            Text(effortBadgeText)
+                                .font(.system(size: 9, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(MagpieTheme.accentSoft)
+                                .foregroundStyle(MagpieTheme.accent)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let mins = key.skydiveMinutes, mins > 0 {
+                        Button(action: onSkydive) {
+                            let label = key.skydiveUsed.map { "Skydive \($0)/\(mins)m" } ?? "Skydive \(mins)m"
+                            Text(label)
+                                .font(.system(size: 9, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background((key.skydiveUsed ?? 0) >= mins ? MagpieTheme.amberSoft : MagpieTheme.cyan.opacity(0.14))
+                                .foregroundStyle((key.skydiveUsed ?? 0) >= mins ? MagpieTheme.amber : MagpieTheme.cyan)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
             }
 
             Spacer()
@@ -1554,6 +1898,32 @@ private struct GatewayKeyCard: View {
                             systemImage: key.memory == true ? "brain.head.profile.fill" : "brain.head.profile"
                         )
                     }
+                    Button {
+                        onUsage(!(key.usage == true))
+                    } label: {
+                        Label(
+                            key.usage == true ? String(localized: "关闭用量查看权限") : String(localized: "允许远端查看用量"),
+                            systemImage: key.usage == true ? "chart.bar.fill" : "chart.bar"
+                        )
+                    }
+                }
+
+                Button(action: onMCP) {
+                    Label(String(localized: "MCP 工具权限…"), systemImage: "server.rack")
+                }
+
+                Button(action: onAliases) {
+                    Label(String(localized: "模型名称别名…"), systemImage: "tag")
+                }
+
+                Button(action: onEfforts) {
+                    Label(String(localized: "推理强度范围…"), systemImage: "dial.medium")
+                }
+
+                if showSkydiveMenu {
+                    Button(action: onSkydive) {
+                        Label(String(localized: "Skydive 每日时长…"), systemImage: "timer")
+                    }
                 }
             }
             Button(action: onRotate) {
@@ -1562,6 +1932,178 @@ private struct GatewayKeyCard: View {
             Divider()
             Button(role: .destructive, action: onDelete) {
                 Label(String(localized: "删除密钥"), systemImage: "trash")
+            }
+        }
+    }
+}
+
+// MARK: - 推理强度范围设置
+private struct GatewayKeyEffortsSheet: View {
+    let keyName: String
+    let initialMin: String
+    let initialMax: String
+    let onSave: (String, String) async -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var minEffort = ""
+    @State private var maxEffort = ""
+    @State private var saving = false
+    @State private var primed = false
+
+    private static let levels: [(id: String, label: String)] = [
+        ("", String(localized: "不限")),
+        ("minimal", "minimal"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "max")
+    ]
+
+    private func rank(_ id: String) -> Int? {
+        guard !id.isEmpty else { return nil }
+        return Self.levels.firstIndex { $0.id == id }
+    }
+
+    private var allowedMin: [(id: String, label: String)] {
+        guard let maxRank = rank(maxEffort) else { return Self.levels }
+        return Self.levels.enumerated().compactMap { $0.offset == 0 || $0.offset <= maxRank ? $0.element : nil }
+    }
+
+    private var allowedMax: [(id: String, label: String)] {
+        guard let minRank = rank(minEffort) else { return Self.levels }
+        return Self.levels.enumerated().compactMap { $0.offset == 0 || $0.offset >= minRank ? $0.element : nil }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker(String(localized: "最低推理强度"), selection: $minEffort) {
+                        ForEach(allowedMin, id: \.id) { item in
+                            Text(item.label).tag(item.id)
+                        }
+                    }
+                    Picker(String(localized: "最高推理强度"), selection: $maxEffort) {
+                        ForEach(allowedMax, id: \.id) { item in
+                            Text(item.label).tag(item.id)
+                        }
+                    }
+                } header: {
+                    Text(keyName)
+                } footer: {
+                    Text(String(localized: "超出范围的请求会被自动夹紧到边界档位；留空「不限」表示不限制该端。"))
+                }
+            }
+            .navigationTitle(String(localized: "推理强度范围"))
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                guard !primed else { return }
+                primed = true
+                minEffort = initialMin
+                maxEffort = initialMax
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        saving = true
+                        Task {
+                            let ok = await onSave(minEffort, maxEffort)
+                            saving = false
+                            if ok { dismiss() }
+                        }
+                    } label: {
+                        if saving { ProgressView().controlSize(.small) }
+                        else { Text(String(localized: "保存")).fontWeight(.semibold) }
+                    }
+                    .disabled(saving)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Skydive 每日分钟上限
+private struct GatewayKeySkydiveSheet: View {
+    let keyName: String
+    let initialMinutes: Int
+    let usedMinutes: Int?
+    let onSave: (Int) async -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var minutesText = ""
+    @State private var errorMessage: String?
+    @State private var saving = false
+    @State private var primed = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Text(String(localized: "每日分钟上限"))
+                        Spacer()
+                        TextField(String(localized: "0 表示不限"), text: $minutesText)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .frame(maxWidth: 120)
+                        Text(String(localized: "分钟"))
+                            .foregroundStyle(MagpieTheme.textMuted)
+                    }
+                    if let usedMinutes {
+                        LabeledContent(String(localized: "今日已用"), value: String(localized: "\(usedMinutes) 分钟"))
+                    }
+                } header: {
+                    Text(keyName)
+                } footer: {
+                    Text(String(localized: "限制该密钥每天可进行的 Skydive 总时长（设为 0 表示不限）。"))
+                }
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage).font(.caption).foregroundStyle(MagpieTheme.red)
+                    }
+                }
+            }
+            .navigationTitle(String(localized: "Skydive 每日时长"))
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                guard !primed else { return }
+                primed = true
+                minutesText = initialMinutes > 0 ? "\(initialMinutes)" : ""
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        let trimmed = minutesText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let mins: Int
+                        if trimmed.isEmpty {
+                            mins = 0
+                        } else if let n = Int(trimmed), n >= 0 {
+                            mins = n
+                        } else {
+                            errorMessage = String(localized: "请输入大于或等于 0 的整数分钟数。")
+                            return
+                        }
+                        saving = true
+                        errorMessage = nil
+                        Task {
+                            let ok = await onSave(mins)
+                            saving = false
+                            if ok { dismiss() }
+                        }
+                    } label: {
+                        if saving { ProgressView().controlSize(.small) }
+                        else { Text(String(localized: "保存")).fontWeight(.semibold) }
+                    }
+                    .disabled(saving)
+                }
             }
         }
     }
@@ -1761,9 +2303,19 @@ private struct GatewayModelsSheet: View {
                     HStack(spacing: 10) {
                         GatewayModelIconBadge(model: model)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(model.displayName)
-                                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(isOff ? MagpieTheme.textMuted : MagpieTheme.textPrimary)
+                            HStack(spacing: 5) {
+                                Text(model.displayName)
+                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(isOff ? MagpieTheme.textMuted : MagpieTheme.textPrimary)
+                                if model.unticked == true {
+                                    Text(String(localized: "已取消勾选"))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(MagpieTheme.textMuted)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(MagpieTheme.cardSecondary, in: Capsule())
+                                }
+                            }
                             Text(model.id)
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(MagpieTheme.textMuted)

@@ -17,6 +17,19 @@ final class LiveIntegrationTests: XCTestCase {
         let state = try await client.send(.get("/api/state"), as: StateDTO.self)
         XCTAssertFalse(state.agents.isEmpty, "应至少解析出一个 Agent")
         XCTAssertNotNil(state.options)
+        // 仅读取常用页面，输出解码数量供本机交叉核对。保存请求只在内存中构造。
+        let providers = try await client.send(.get("/api/providers"), as: ProvidersResponseDTO.self)
+        let groups = try await client.send(.get("/api/groups"), as: GroupsResponseDTO.self)
+        let quotas = try await client.send(.get("/api/usage/quotas"), as: [QuotaItemDTO].self, timeout: 60)
+        let sessions = try await client.send(.get("/api/sessions"), as: SessionsResponseDTO.self, timeout: 60)
+        let trace = try await client.send(.get("/api/gateway/trace?after=0"), as: GatewayTraceDTO.self)
+        XCTAssertEqual(Set(sessions.sessions.map(\.listID)).count, sessions.sessions.count)
+        for group in groups.groups {
+            let request = GroupSaveRequest.saving(draft: group.draft, editing: group, from: group.id)
+            XCTAssertTrue(request.levels == group.levels)
+            XCTAssertTrue(request.ruleOnly == group.ruleOnly)
+        }
+        print("Live counts: providers \(providers.providers.count), groups \((groups.groups).count), quotas \(quotas.count), sessions \(sessions.sessions.count), routes \(trace.routes?.count ?? 0)")
         // 展开第一个 Agent 的 model 字段选项，验证索引解析不越界。
         if let agent = state.agents.first, let field = agent.fields.first(where: { $0.key == "model" }) {
             let resolved = state.options(for: field)

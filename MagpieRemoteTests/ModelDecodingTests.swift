@@ -149,6 +149,70 @@ final class ModelDecodingTests: XCTestCase {
         let quotas = try JSONDecoder().decode([QuotaItemDTO].self, from: quotaJson)
         XCTAssertEqual(quotas.count, 1)
         XCTAssertEqual(quotas[0].windows?.first?.percentUsed, 45.5)
+
+        // 上游 QuotaWindow.Used 已是 0–100 百分比，低用量不放大、越界值裁剪到 0...100
+        let boundaryQuotaJson = """
+        [
+          {
+            "provider": "zcode",
+            "name": "ZCode",
+            "windows": [
+              {"name": "30 days", "used": 1.0, "remaining": 99.0},
+              {"name": "MCP", "used": 0.7, "remaining": 99.3},
+              {"name": "Over", "used": 120.0},
+              {"name": "Negative", "used": -5.0},
+              {"name": "Missing"}
+            ]
+          }
+        ]
+        """.data(using: .utf8)!
+
+        let boundaryQuotas = try JSONDecoder().decode([QuotaItemDTO].self, from: boundaryQuotaJson)
+        let boundaryWindows = try XCTUnwrap(boundaryQuotas.first?.windows)
+        XCTAssertEqual(boundaryWindows.map(\.percentUsed), [1.0, 0.7, 100.0, 0.0, 0.0])
+
+        // 路由试算预览 GroupPlanRowDTO.used 同样是 0–100 百分比
+        let planJson = """
+        {
+          "routing": "smart",
+          "rows": [
+            {"provider": "zcode", "known": true, "used": 1.0},
+            {"provider": "zcode", "known": true, "used": 0.7},
+            {"provider": "zcode", "known": true, "used": 120.0},
+            {"provider": "zcode", "known": true, "used": -5.0}
+          ]
+        }
+        """.data(using: .utf8)!
+        let plan = try JSONDecoder().decode(GroupPlanDTO.self, from: planJson)
+        XCTAssertEqual(plan.rows.compactMap(\.percentUsed), [1.0, 0.7, 100.0, 0.0])
+
+        // 配额历史对齐上游 QuotaHistory（lines[].points[].left，已为 0–100 剩余百分比）
+        let historyJson = """
+        [
+          {
+            "provider": "codex",
+            "user": "alice@example.com",
+            "lines": [
+              {
+                "name": "5 hours",
+                "points": [
+                  {"at": "2026-12-19T12:00:00Z", "left": 99.3},
+                  {"at": "2026-12-19T12:10:00Z", "left": 0.7},
+                  {"at": "2026-12-19T12:20:00Z", "left": 120.0},
+                  {"at": "2026-12-19T12:30:00Z", "left": -5.0}
+                ]
+              }
+            ]
+          }
+        ]
+        """.data(using: .utf8)!
+        let history = try JSONDecoder().decode([QuotaHistoryDTO].self, from: historyJson)
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history[0].provider, "codex")
+        XCTAssertEqual(history[0].user, "alice@example.com")
+        let line = try XCTUnwrap(history[0].lines?.first)
+        XCTAssertEqual(line.name, "5 hours")
+        XCTAssertEqual(line.points?.compactMap(\.percentLeft), [99.3, 0.7, 100.0, 0.0])
     }
 
     func testDecodeSessions() throws {
@@ -1087,5 +1151,326 @@ final class ModelDecodingTests: XCTestCase {
         """.data(using: .utf8)!
         let changes = try JSONDecoder().decode(PluginChangesResponseDTO.self, from: changesJSON)
         XCTAssertEqual(changes.changes["@magpie-community/opencode-agy-cli-auth"]?.first?.version, "0.1.176")
+    }
+
+    func testGroupReorderAndSavePreservesUpstreamFieldsAndPlacedOrder() throws {
+        // 1. 含模式匹配与扩展上游字段的路由组调序：members 排除 matched，placed 携带完整新顺序，其余字段无损保留
+        let matchedGroupJSON = """
+        {
+          "id": "free-pool",
+          "ref": "group/free-pool",
+          "name": "Free Pool",
+          "note": "Primary free sources",
+          "members": ["anthropic/claude-opus-4-6", "openrouter/a:free", "openrouter/b:free"],
+          "match": ["openrouter/*:free"],
+          "matched": ["openrouter/a:free", "openrouter/b:free"],
+          "placed": ["anthropic/claude-opus-4-6", "openrouter/a:free", "openrouter/b:free"],
+          "routing": "order",
+          "affinity": "session",
+          "unlists": true,
+          "sink": false,
+          "noSink": true,
+          "firstToken": 30,
+          "patience": 90,
+          "off": ["openrouter/a:free"],
+          "pick": "openrouter/b:free",
+          "review": "anthropic/claude-opus-4-6",
+          "intentSure": 0.6,
+          "effort": "auto",
+          "context": 200000,
+          "compact": 150000,
+          "levels": ["low", "high"],
+          "fast": ["anthropic/claude-opus-4-6"],
+          "ultra": ["anthropic/claude-opus-4-6"],
+          "weights": {"anthropic/claude-opus-4-6": 3, "openrouter/b:free": 2},
+          "effortMaps": {"anthropic/claude-opus-4-6": {"high": "xhigh"}},
+          "family": "claude",
+          "redact": "on",
+          "former": ["legacy-free"],
+          "keys": ["k1"],
+          "accounts": ["anthropic/acc-1"],
+          "template": "steady"
+        }
+        """.data(using: .utf8)!
+
+        let matchedGroup = try JSONDecoder().decode(GroupDTO.self, from: matchedGroupJSON)
+        XCTAssertEqual(matchedGroup.note, "Primary free sources")
+        XCTAssertEqual(matchedGroup.match, ["openrouter/*:free"])
+        XCTAssertEqual(matchedGroup.matched, ["openrouter/a:free", "openrouter/b:free"])
+        XCTAssertEqual(matchedGroup.weights?["anthropic/claude-opus-4-6"], 3)
+
+        let reordered = ["openrouter/b:free", "anthropic/claude-opus-4-6", "openrouter/a:free"]
+        let reorderReq = GroupSaveRequest.reordering(group: matchedGroup, members: reordered)
+        let reorderData = try JSONEncoder().encode(reorderReq)
+        let reorderObj = try XCTUnwrap(JSONSerialization.jsonObject(with: reorderData) as? [String: Any])
+
+        XCTAssertEqual(reorderObj["id"] as? String, "free-pool")
+        XCTAssertEqual(reorderObj["from"] as? String, "free-pool")
+        XCTAssertEqual(reorderObj["members"] as? [String], ["anthropic/claude-opus-4-6"])
+        XCTAssertEqual(reorderObj["placed"] as? [String], reordered)
+        XCTAssertEqual(reorderObj["match"] as? [String], ["openrouter/*:free"])
+        XCTAssertEqual(reorderObj["note"] as? String, "Primary free sources")
+        XCTAssertEqual(reorderObj["noSink"] as? Bool, true)
+        XCTAssertEqual(reorderObj["firstToken"] as? Int, 30)
+        XCTAssertEqual(reorderObj["patience"] as? Int, 90)
+        XCTAssertEqual(reorderObj["off"] as? [String], ["openrouter/a:free"])
+        XCTAssertEqual(reorderObj["pick"] as? String, "openrouter/b:free")
+        XCTAssertEqual(reorderObj["review"] as? String, "anthropic/claude-opus-4-6")
+        XCTAssertEqual(reorderObj["fast"] as? [String], ["anthropic/claude-opus-4-6"])
+        XCTAssertEqual(reorderObj["ultra"] as? [String], ["anthropic/claude-opus-4-6"])
+        XCTAssertEqual((reorderObj["weights"] as? [String: Int])?["anthropic/claude-opus-4-6"], 3)
+        XCTAssertEqual((reorderObj["effortMaps"] as? [String: [String: String]])?["anthropic/claude-opus-4-6"]?["high"], "xhigh")
+        XCTAssertEqual(reorderObj["levels"] as? [String], ["low", "high"])
+        XCTAssertEqual(reorderObj["redact"] as? String, "on")
+        XCTAssertEqual(reorderObj["template"] as? String, "steady")
+
+        // 2. 自动发现组原地调序：保留原 auto-* ID 与 from，不强制新建副本
+        let autoGroupJSON = """
+        {
+          "id": "auto-claude-opus-4-6",
+          "ref": "auto/claude-opus-4-6",
+          "name": "Claude Opus 4.6",
+          "auto": true,
+          "members": ["anthropic/claude-opus-4-6", "openrouter/claude-opus-4-6"]
+        }
+        """.data(using: .utf8)!
+        let autoGroup = try JSONDecoder().decode(GroupDTO.self, from: autoGroupJSON)
+        let autoReordered = ["openrouter/claude-opus-4-6", "anthropic/claude-opus-4-6"]
+        let autoReq = GroupSaveRequest.reordering(group: autoGroup, members: autoReordered)
+        let autoObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try JSONEncoder().encode(autoReq)) as? [String: Any])
+
+        XCTAssertEqual(autoObj["id"] as? String, "auto-claude-opus-4-6")
+        XCTAssertEqual(autoObj["from"] as? String, "auto-claude-opus-4-6")
+        XCTAssertEqual(autoObj["members"] as? [String], autoReordered)
+        XCTAssertEqual(autoObj["placed"] as? [String], autoReordered)
+
+        // 3. 编辑页保存时：移除失效成员关联配置，并将 "smart" 策略规范化为空字符串
+        var draft = matchedGroup.draft
+        draft.routing = "smart"
+        draft.sink = true
+        draft.members = ["openrouter/b:free", "openrouter/a:free"]
+        let saveReq = GroupSaveRequest.saving(draft: draft, editing: matchedGroup, from: matchedGroup.id)
+        let saveObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try JSONEncoder().encode(saveReq)) as? [String: Any])
+
+        XCTAssertEqual(saveObj["routing"] as? String, "")
+        XCTAssertEqual(saveObj["members"] as? [String], [])
+        XCTAssertEqual(saveObj["placed"] as? [String], ["openrouter/b:free", "openrouter/a:free"])
+        XCTAssertNil(saveObj["noSink"])
+        XCTAssertEqual(saveObj["fast"] as? [String], [])
+        XCTAssertEqual(saveObj["ultra"] as? [String], [])
+        XCTAssertNil(saveObj["review"])
+        XCTAssertEqual((saveObj["weights"] as? [String: Int])?.count, 1)
+        XCTAssertEqual((saveObj["weights"] as? [String: Int])?["openrouter/b:free"], 2)
+    }
+
+    func testAgentArrangeRequestPreservesHiddenAndShownSettings() throws {
+        let settingsJSON = """
+        {
+          "agentOrder": ["claude", "codex"],
+          "agentsHidden": ["cursor", "windsurf"],
+          "agentsShown": ["pi"],
+          "usageOrder": ["kimi", "codex"]
+        }
+        """.data(using: .utf8)!
+        let settings = try JSONDecoder().decode(SettingsDTO.self, from: settingsJSON)
+        XCTAssertEqual(settings.agentOrder, ["claude", "codex"])
+        XCTAssertEqual(settings.agentsHidden, ["cursor", "windsurf"])
+        XCTAssertEqual(settings.agentsShown, ["pi"])
+        XCTAssertEqual(settings.usageOrder, ["kimi", "codex"])
+
+        let request = AgentArrangeRequest(order: ["codex", "claude"], preserving: settings)
+        let data = try JSONEncoder().encode(request)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(obj["order"] as? [String], ["codex", "claude"])
+        XCTAssertEqual(obj["hidden"] as? [String], ["cursor", "windsurf"])
+        XCTAssertEqual(obj["shown"] as? [String], ["pi"])
+    }
+
+    func testProviderAccountLoginItemsAndGatewayKeyOrderPlannerAndUsageQuotaOrder() throws {
+        // 1. ProviderDTO.accountLoginItems 准确解析 active / on / plan 与 canBeFirst
+        let provJSON = """
+        {
+          "id": "codex",
+          "name": "Codex",
+          "account": {
+            "user": "a@x.dev",
+            "logins": [
+              {"agent": "codex", "user": "a@x.dev", "plan": "pro", "active": true, "on": true},
+              {"agent": "codex", "user": "b@x.dev", "plan": "plus", "active": false, "on": true},
+              {"agent": "codex", "user": "c@x.dev", "plan": "free", "active": false, "on": false}
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+        let provider = try JSONDecoder().decode(ProviderDTO.self, from: provJSON)
+        let logins = provider.accountLoginItems
+        XCTAssertEqual(logins.map(\.user), ["a@x.dev", "b@x.dev", "c@x.dev"])
+        XCTAssertTrue(logins[0].canBeFirst)
+        XCTAssertTrue(logins[1].canBeFirst)
+        XCTAssertFalse(logins[2].canBeFirst)
+        XCTAssertEqual(logins[1].plan, "plus")
+
+        // 2. GatewayKeyOrderPlanner 规划 move-key 序列并回放验证完全一致
+        let current = ["k1", "k2", "k3", "k4"]
+        let singleMove = GatewayKeyOrderPlanner.moves(from: current, to: ["k4", "k1", "k2", "k3"])
+        XCTAssertEqual(singleMove, [GatewayKeyOrderPlanner.Move(key: "k4", index: 0)])
+
+        let reversedTarget = ["k4", "k3", "k2", "k1"]
+        let reverseMoves = GatewayKeyOrderPlanner.moves(from: current, to: reversedTarget)
+        var simulated = current
+        for step in reverseMoves {
+            let fromIdx = try XCTUnwrap(simulated.firstIndex(of: step.key))
+            simulated.remove(at: fromIdx)
+            simulated.insert(step.key, at: step.index)
+        }
+        XCTAssertEqual(simulated, reversedTarget)
+        XCTAssertTrue(GatewayKeyOrderPlanner.moves(from: current, to: current).isEmpty)
+
+        // 3. UsageViewModel.orderedQuotas 按 usageOrder 分组排序，保留同提供方多账号顺序与未列出提供方
+        let quotas = [
+            QuotaItemDTO(provider: "codex", name: "Codex", user: "a@x.dev"),
+            QuotaItemDTO(provider: "codex", name: "Codex", user: "b@x.dev"),
+            QuotaItemDTO(provider: "claude", name: "Claude", user: "c@x.dev"),
+            QuotaItemDTO(provider: "kimi", name: "Kimi", user: "k@x.dev"),
+            QuotaItemDTO(provider: "zai", name: "Z.ai", user: "z@x.dev")
+        ]
+        let sorted = UsageViewModel.orderedQuotas(quotas, by: ["kimi", "codex"])
+        XCTAssertEqual(sorted.map(\.provider), ["kimi", "codex", "codex", "claude", "zai"])
+        XCTAssertEqual(sorted.filter { $0.provider == "codex" }.compactMap(\.user), ["a@x.dev", "b@x.dev"])
+
+        let grouped = UsageViewModel.uniqueQuotaProviders(sorted)
+        XCTAssertEqual(grouped.map(\.provider), ["kimi", "codex", "claude", "zai"])
+        XCTAssertEqual(grouped.first(where: { $0.provider == "codex" })?.count, 2)
+    }
+
+    func testAgyModelsAndSwitchMessages() throws {
+        let providersJSON = """
+        {
+          "providers": [
+            {
+              "id": "agy-cli",
+              "name": "Antigravity CLI",
+              "switchOnly": true,
+              "autoSwitch": true,
+              "agyWait": {
+                "from": "a@x.com",
+                "to": "b@x.com",
+                "app": true,
+                "pids": [101, 202],
+                "plugin": [303],
+                "picked": true,
+                "turn": false,
+                "quits": true
+              }
+            }
+          ],
+          "agyMove": ["old1@x.com", "old2@x.com"],
+          "agyMoved": [
+            {"user": "old1@x.com", "status": "added", "plan": "pro"},
+            {"user": "old2@x.com", "status": "failed", "error": "invalid grant"}
+          ],
+          "agyPick": {
+            "to": "b@x.com",
+            "restarted": true,
+            "reopened": true,
+            "waiting": false,
+            "app": true,
+            "pids": [],
+            "plugin": [],
+            "turn": false,
+            "stillOpen": false,
+            "quits": true
+          }
+        }
+        """.data(using: .utf8)!
+
+        let res = try JSONDecoder().decode(ProvidersResponseDTO.self, from: providersJSON)
+        XCTAssertEqual(res.agyMove, ["old1@x.com", "old2@x.com"])
+        XCTAssertEqual(res.agyMoved?.count, 2)
+        XCTAssertEqual(res.agyMoved?.last?.status, "failed")
+        XCTAssertEqual(res.agyMoved?.last?.error, "invalid grant")
+
+        let pick = try XCTUnwrap(res.agyPick)
+        XCTAssertEqual(pick.to, "b@x.com")
+        XCTAssertEqual(pick.restarted, true)
+        XCTAssertEqual(pick.reopened, true)
+        XCTAssertTrue(AgySwitchMessage.describe(pick: pick).contains("b@x.com"))
+
+        let wait = try XCTUnwrap(res.providers.first?.agyWait)
+        XCTAssertEqual(wait.app, true)
+        XCTAssertEqual(wait.pids, [101, 202])
+        XCTAssertEqual(wait.plugin, [303])
+        XCTAssertEqual(wait.picked, true)
+        XCTAssertEqual(wait.quits, true)
+        XCTAssertTrue(AgySwitchMessage.describe(wait: wait).contains("b@x.com"))
+    }
+
+    func testUpstreamParityModelsDecoding() throws {
+        // 1. ModelSpeedDTO & ModelLoadsSnapshot
+        let speedJSON = #"{"openai/gpt-5": {"ttft": 420, "tps": 85.4, "n": 12}}"#.data(using: .utf8)!
+        let speeds = try JSONDecoder().decode([String: ModelSpeedDTO].self, from: speedJSON)
+        XCTAssertEqual(speeds["openai/gpt-5"]?.ttft, 420)
+        XCTAssertEqual(speeds["openai/gpt-5"]?.compactSummary, "85 tok/s · 420ms")
+
+        let loadsJSON = #"{"provider/m1": 45, "provider/m2": [20, 80], "@tags": {"provider/m1": "fast"}}"#.data(using: .utf8)!
+        let rawLoads = try JSONDecoder().decode([String: JSONValue].self, from: loadsJSON)
+        let loadsSnap = ModelLoadsSnapshot.parse(from: rawLoads)
+        XCTAssertEqual(loadsSnap.loadLabel(for: "provider/m1"), "45%")
+        XCTAssertEqual(loadsSnap.loadLabel(for: "provider/m2"), "20–80%")
+        XCTAssertEqual(loadsSnap.tagLabel(for: "provider/m1"), "fast")
+
+        // 2. ModelPriceResponseDTO & OpenRouterEndpointDTO
+        let priceJSON = """
+        {"model":"claude-sonnet-4","price":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75},"maker":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}}
+        """.data(using: .utf8)!
+        let priceRes = try JSONDecoder().decode(ModelPriceResponseDTO.self, from: priceJSON)
+        XCTAssertEqual(priceRes.price?.cacheWrite, 3.75)
+
+        let orJSON = #"[{"slug":"deepinfra/fp4","name":"DeepInfra","quant":"fp4","context":131072,"input":0.5,"output":1.5}]"#.data(using: .utf8)!
+        let endpoints = try JSONDecoder().decode([OpenRouterEndpointDTO].self, from: orJSON)
+        XCTAssertEqual(endpoints.first?.slug, "deepinfra/fp4")
+
+        // 3. GatewayFixDTO & ClaudeRelocationResultDTO
+        let fixJSON = #"{"ok":false,"reason":"other","version":"0.9.0","port":"3425"}"#.data(using: .utf8)!
+        let fix = try JSONDecoder().decode(GatewayFixDTO.self, from: fixJSON)
+        XCTAssertFalse(fix.ok)
+        XCTAssertTrue(fix.summaryMessage.contains("0.9.0"))
+
+        let relocJSON = #"{"from":"/old","to":"/new","sessions":4,"files":8,"bytes":4096,"token":"abc123","backup":"/bak"}"#.data(using: .utf8)!
+        let reloc = try JSONDecoder().decode(ClaudeRelocationResultDTO.self, from: relocJSON)
+        XCTAssertEqual(reloc.sessions, 4)
+        XCTAssertEqual(reloc.token, "abc123")
+
+        // 4. ClaudeMemStatusDTO, LibraryBrowserStateDTO, BuiltinPluginDTO, PluginPageDTO
+        let cmJSON = #"{"found":true,"new":7}"#.data(using: .utf8)!
+        let cm = try JSONDecoder().decode(ClaudeMemStatusDTO.self, from: cmJSON)
+        XCTAssertEqual(cm.found, true)
+        XCTAssertEqual(cm.newCount, 7)
+
+        let browserJSON = #"{"dir":"~/ext","written":true,"version":"1.2.0","connected":true,"browser":"Chrome","outdated":false}"#.data(using: .utf8)!
+        let br = try JSONDecoder().decode(LibraryBrowserStateDTO.self, from: browserJSON)
+        XCTAssertEqual(br.connected, true)
+
+        let builtinJSON = #"[{"id":"memory","name":"Memory","sub":"Shared memory","on":true,"inUse":2,"use":"2 memories"}]"#.data(using: .utf8)!
+        let builtins = try JSONDecoder().decode([BuiltinPluginDTO].self, from: builtinJSON)
+        XCTAssertEqual(builtins.first?.inUse, 2)
+
+        let pageJSON = #"[{"spec":"pkg-a","name":"Pkg A","key":"pkg-a","title":"Dashboard","titles":{"zh":"仪表盘"},"url":"/p/pkg-a"}]"#.data(using: .utf8)!
+        let pages = try JSONDecoder().decode([PluginPageDTO].self, from: pageJSON)
+        XCTAssertEqual(pages.first?.displayTitle, "仪表盘")
+
+        // 5. HTTPSStateDTO, PrivacyModelStateDTO, ServerWhatsNewDTO
+        let httpsJSON = #"{"on":true,"served":true,"ca":"abcdef","cert":{"from":"magpie","subject":"localhost"}}"#.data(using: .utf8)!
+        let hs = try JSONDecoder().decode(HTTPSStateDTO.self, from: httpsJSON)
+        XCTAssertEqual(hs.served, true)
+        XCTAssertEqual(hs.cert?.from, "magpie")
+
+        let pmJSON = #"{"on":true,"id":"gliner","minScore":0.6,"defaultScore":0.5,"models":[{"id":"gliner","name":"GLiNER","installed":true}]}"#.data(using: .utf8)!
+        let pm = try JSONDecoder().decode(PrivacyModelStateDTO.self, from: pmJSON)
+        XCTAssertEqual(pm.models?.first?.installed, true)
+
+        let wnJSON = #"{"show":true,"current":"1.2.3","releases":[{"version":"1.2.3","body":"Highlights"}]}"#.data(using: .utf8)!
+        let wn = try JSONDecoder().decode(ServerWhatsNewDTO.self, from: wnJSON)
+        XCTAssertEqual(wn.releases?.first?.version, "1.2.3")
     }
 }

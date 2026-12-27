@@ -141,13 +141,56 @@ struct ModelPickerView: View {
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundStyle(MagpieTheme.textMuted)
                                     }
-                                    if let note = option.note {
+                                    if let note = option.note, !note.isEmpty {
                                         Text(note)
                                             .font(.caption2)
                                             .foregroundStyle(MagpieTheme.textSecondary)
                                     }
+
+                                    let refKey = option.ref ?? option.value
+                                    let speedText = viewModel.modelSpeeds[refKey]?.compactSummary
+                                    let loadText = viewModel.modelLoads.loadLabel(for: refKey)
+                                    let dynamicTag = viewModel.modelLoads.tagLabel(for: refKey) ?? option.tag
+                                    if speedText != nil || loadText != nil || (dynamicTag?.isEmpty == false) || option.free == true || option.zero == true {
+                                        HStack(spacing: 6) {
+                                            if option.free == true || option.zero == true {
+                                                MagpieStatusChip(text: String(localized: "免费"), color: MagpieTheme.green)
+                                            }
+                                            if let speedText {
+                                                MagpieStatusChip(text: speedText, color: MagpieTheme.cyan)
+                                            }
+                                            if let loadText {
+                                                MagpieStatusChip(text: String(localized: "负载 \(loadText)"), color: MagpieTheme.amber)
+                                            }
+                                            if let dynamicTag, !dynamicTag.isEmpty {
+                                                MagpieStatusChip(text: dynamicTag, color: MagpieTheme.textMuted)
+                                            }
+                                        }
+                                        .padding(.top, 2)
+                                    }
                                 }
                                 Spacer()
+                                if let fastFor = option.fastFor, !fastFor.isEmpty, let ref = option.ref, !ref.isEmpty {
+                                    Button {
+                                        cycleFastTier(forAgent: fastFor, option: option, ref: ref)
+                                    } label: {
+                                        let label: String = {
+                                            if option.ultra == true { return "Ultra" }
+                                            if option.fast == true { return "Fast" }
+                                            return String(localized: "标准")
+                                        }()
+                                        let color: Color = option.ultra == true
+                                            ? MagpieTheme.amber
+                                            : (option.fast == true ? MagpieTheme.green : MagpieTheme.textMuted)
+                                        Label(label, systemImage: "bolt.fill")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(color)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(color.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                                 if option.value == field?.value {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 14, weight: .bold))
@@ -217,6 +260,10 @@ struct ModelPickerView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
             }
         }
+        .task {
+            guard !isEffortField, let client = app.client else { return }
+            await viewModel.loadSpeedsAndLoads(client: client)
+        }
     }
 
     @ViewBuilder
@@ -257,6 +304,37 @@ struct ModelPickerView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .contentShape(Rectangle())
+    }
+
+    private func cycleFastTier(forAgent: String, option: ModelOption, ref: String) {
+        guard let client = app.client else { return }
+        let nextFast: Bool
+        let nextUltra: Bool
+        if option.ultra == true {
+            nextFast = false
+            nextUltra = false
+        } else if option.fast == true {
+            if option.ultraOk == true {
+                nextFast = true
+                nextUltra = true
+            } else {
+                nextFast = false
+                nextUltra = false
+            }
+        } else {
+            nextFast = true
+            nextUltra = false
+        }
+        Task {
+            _ = await viewModel.setAgentFast(
+                client: client,
+                app: app,
+                forAgent: forAgent,
+                ref: ref,
+                fast: nextFast,
+                ultra: nextUltra
+            )
+        }
     }
 
     private func select(_ value: String) {

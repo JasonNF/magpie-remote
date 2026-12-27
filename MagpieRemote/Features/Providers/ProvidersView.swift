@@ -10,7 +10,11 @@ struct ProvidersView: View {
     @State private var showingAddSheet = false
     @State private var isOffExpanded = true
     @State private var showingOrderSheet = false
+    @State private var showingDisabledModels = false
+    @State private var showingGroupsManager = false
+    @State private var showingImportApps = false
     @State private var testMessage: String?
+    @AppStorage("magpie.agyMoveHidden") private var agyMoveHiddenIDs = ""
     @Namespace private var zoomNamespace
 
     private var activeProviders: [ProviderDTO] {
@@ -24,7 +28,9 @@ struct ProvidersView: View {
     private func filtered(_ list: [ProviderDTO]) -> [ProviderDTO] {
         if searchText.isEmpty { return list }
         return list.filter {
+            $0.shownName.localizedCaseInsensitiveContains(searchText) ||
             $0.name.localizedCaseInsensitiveContains(searchText) ||
+            ($0.vendorName?.localizedCaseInsensitiveContains(searchText) ?? false) ||
             $0.id.localizedCaseInsensitiveContains(searchText) ||
             ($0.host?.localizedCaseInsensitiveContains(searchText) ?? false)
         }
@@ -75,9 +81,39 @@ struct ProvidersView: View {
                         .magpieCard(padding: 12)
                     }
 
+                    // 一键迁移已下架 Antigravity 账号到本地 agy-cli（upstream agyMove）
+                    let agyMoveIDs = viewModel.agyMove.joined(separator: ",")
+                    let showAgyMove = !viewModel.agyMove.isEmpty && (
+                        agyMoveHiddenIDs != agyMoveIDs ||
+                        viewModel.agyMoveBusy ||
+                        viewModel.agyMoveError != nil ||
+                        viewModel.agyMoveNotice != nil
+                    )
+                    if showAgyMove {
+                        agyMoveBanner(idsSignature: agyMoveIDs)
+                    } else if let notice = viewModel.agyMoveNotice {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(MagpieTheme.green)
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.textPrimary)
+                            Spacer(minLength: 0)
+                            Button {
+                                viewModel.agyMoveNotice = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(MagpieTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .magpieCard(padding: 12)
+                    }
+
                     // 已下架旧插件迁移提醒（upstream withdrawn）
                     if !viewModel.withdrawn.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
                                 Image(systemName: "exclamationmark.circle.fill")
                                     .foregroundStyle(MagpieTheme.amber)
@@ -88,38 +124,153 @@ struct ProvidersView: View {
                             ForEach(viewModel.withdrawn) { item in
                                 let label = item.name ?? item.id
                                 let replacement = item.instead ?? item.insteadId
-                                Text(
-                                    replacement != nil
-                                        ? String(localized: "\(label) 已下架，建议改用 \(replacement!)。")
-                                        : String(localized: "\(label) 已下架，请在 Plugins 页停用或移除。")
-                                )
-                                .font(.caption2)
-                                .foregroundStyle(MagpieTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if item.beside == true, let insteadName = replacement {
+                                        Text(String(localized: "\(insteadName) 已接管你的账号，可停用旧插件 \(label)。"))
+                                            .font(.caption2)
+                                            .foregroundStyle(MagpieTheme.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if let spec = item.spec, !spec.isEmpty {
+                                            Button {
+                                                guard let client = app.client else { return }
+                                                Task { await viewModel.disableWithdrawnPlugin(client: client, spec: spec) }
+                                            } label: {
+                                                Text(String(localized: "停用 \(label)"))
+                                                    .font(.caption.weight(.semibold))
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .disabled(viewModel.isOperating)
+                                        }
+                                    } else {
+                                        Text(
+                                            replacement != nil
+                                                ? String(localized: "\(label) 已下架，建议改用 \(replacement!)。即使改用内置本地运行，在其他 Agent 中复用账号仍可能触发封号风险。")
+                                                : String(localized: "\(label) 已下架，请在 Plugins 页停用或移除。")
+                                        )
+                                        .font(.caption2)
+                                        .foregroundStyle(MagpieTheme.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .magpieCard(padding: 12)
                     }
 
-                    // 活跃 Providers 卡片列表
-                    if !activeProviders.isEmpty {
+                    // Codex Daemon / App 状态提示横幅
+                    if (viewModel.codexDaemon?.isEmpty == false) || (viewModel.codexApp?.isEmpty == false) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(String(localized: "已启用的提供方 (\(activeProviders.count))"))
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                    .foregroundStyle(MagpieTheme.accent)
+                                Text(viewModel.codexDaemon?.isEmpty == false ? viewModel.codexDaemon! : (viewModel.codexApp ?? ""))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(MagpieTheme.textPrimary)
+                                Spacer(minLength: 0)
+                            }
+                            HStack(spacing: 8) {
+                                Button(String(localized: "重启应用/服务")) {
+                                    guard let client = app.client else { return }
+                                    let action = (viewModel.codexDaemon?.isEmpty == false) ? "restart" : "restart-app"
+                                    Task { _ = await viewModel.runCodexDaemonAction(client: client, action: action) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button(String(localized: "忽略")) {
+                                    guard let client = app.client else { return }
+                                    let action = (viewModel.codexDaemon?.isEmpty == false) ? "dismiss" : "dismiss-app"
+                                    Task { _ = await viewModel.runCodexDaemonAction(client: client, action: action) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .magpieCard(padding: 12)
+                    }
+
+                    // 用户自定义分组（#7230 + 按名称正则自动归类）
+                    let resolvedGroups = ProviderGroupDTO.resolvedMembers(
+                        groups: viewModel.providerGroups,
+                        providers: activeProviders
+                    )
+                    ForEach(viewModel.providerGroups) { group in
+                        let members = resolvedGroups.byGroupID[group.id] ?? []
+                        if !members.isEmpty || searchText.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Button {
+                                    guard let client = app.client else { return }
+                                    Task { await viewModel.foldProviderGroup(client: client, id: group.id, folded: !group.isFolded) }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: group.isFolded ? "chevron.right" : "chevron.down")
+                                            .font(.caption2.weight(.bold))
+                                        Text("\(group.name) (\(members.count))")
+                                            .font(.caption.weight(.semibold))
+                                        if !group.trimmedMatch.isEmpty {
+                                            Text("/\(group.trimmedMatch)/")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(MagpieTheme.accent)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(MagpieTheme.accentSoft, in: Capsule())
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .foregroundStyle(MagpieTheme.textSecondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                if !group.isFolded {
+                                    LazyVStack(spacing: 10) {
+                                        ForEach(members) { provider in
+                                            NavigationLink(value: provider.id) {
+                                                ProviderCard(
+                                                    provider: provider,
+                                                    onTurnOn: { toggleProvider(provider.id, turnOn: true) },
+                                                    onTurnOffFor: { hours in turnOffProvider(provider.id, hours: hours) }
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .matchedTransitionSource(id: provider.id, in: zoomNamespace)
+                                            .contextMenu {
+                                                providerContextMenu(provider, currentGroupID: group.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 活跃 Providers 卡片列表（未分配到自定义分组的提供方）
+                    let ungroupedActive = resolvedGroups.ungrouped
+                    if !ungroupedActive.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(
+                                viewModel.providerGroups.isEmpty
+                                    ? String(localized: "已启用的提供方 (\(ungroupedActive.count))")
+                                    : String(localized: "其他已启用 (\(ungroupedActive.count))")
+                            )
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(MagpieTheme.textMuted)
 
                             LazyVStack(spacing: 10) {
-                                ForEach(activeProviders) { provider in
+                                ForEach(ungroupedActive) { provider in
                                     NavigationLink(value: provider.id) {
-                                        ProviderCard(provider: provider) { turnOn in
-                                            toggleProvider(provider.id, turnOn: turnOn)
-                                        }
+                                        ProviderCard(
+                                            provider: provider,
+                                            onTurnOn: { toggleProvider(provider.id, turnOn: true) },
+                                            onTurnOffFor: { hours in turnOffProvider(provider.id, hours: hours) }
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                     .matchedTransitionSource(id: provider.id, in: zoomNamespace)
                                     .contextMenu {
-                                        providerContextMenu(provider)
+                                        providerContextMenu(provider, currentGroupID: nil)
                                     }
                                 }
                             }
@@ -149,14 +300,16 @@ struct ProvidersView: View {
                                 LazyVStack(spacing: 10) {
                                     ForEach(offProviders) { provider in
                                         NavigationLink(value: provider.id) {
-                                            ProviderCard(provider: provider) { turnOn in
-                                                toggleProvider(provider.id, turnOn: turnOn)
-                                            }
+                                            ProviderCard(
+                                                provider: provider,
+                                                onTurnOn: { toggleProvider(provider.id, turnOn: true) },
+                                                onTurnOffFor: { hours in turnOffProvider(provider.id, hours: hours) }
+                                            )
                                         }
                                         .buttonStyle(.plain)
                                         .matchedTransitionSource(id: provider.id, in: zoomNamespace)
                                         .contextMenu {
-                                            providerContextMenu(provider)
+                                            providerContextMenu(provider, currentGroupID: nil)
                                         }
                                         .transition(.magpieContent)
                                     }
@@ -196,7 +349,7 @@ struct ProvidersView: View {
                 .animation(.spring(response: 0.35, dampingFraction: 0.86), value: viewModel.providers.map(\.id))
             }
             .magpiePageBackground()
-            .searchable(text: $searchText, prompt: String(localized: "搜索提供方或域名…"))
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索提供方或域名…"))
             .navigationTitle(String(localized: "模型"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationDestination(for: String.self) { id in
@@ -208,9 +361,25 @@ struct ProvidersView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
                         Button {
+                            showingGroupsManager = true
+                        } label: {
+                            Label(String(localized: "管理自定义分组…"), systemImage: "folder.badge.gearshape")
+                        }
+                        Button {
+                            showingImportApps = true
+                        } label: {
+                            Label(String(localized: "从其他应用导入…"), systemImage: "square.and.arrow.down.on.square")
+                        }
+                        Divider()
+                        Button {
                             showingOrderSheet = true
                         } label: {
                             Label(String(localized: "调整提供方顺序"), systemImage: "arrow.up.arrow.down")
+                        }
+                        Button {
+                            showingDisabledModels = true
+                        } label: {
+                            Label(String(localized: "全局禁用模型…"), systemImage: "nosign")
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -229,10 +398,38 @@ struct ProvidersView: View {
                 AddProviderView()
                     .environment(viewModel)
             }
+            .sheet(isPresented: $showingDisabledModels) {
+                DisabledModelsSheet(viewModel: viewModel)
+            }
+            .sheet(isPresented: $showingGroupsManager) {
+                ProviderGroupsManagerSheet(viewModel: viewModel)
+            }
+            .sheet(isPresented: $showingImportApps) {
+                ProviderImportAppsSheet(viewModel: viewModel)
+            }
             .sheet(isPresented: $showingOrderSheet) {
-                ProviderOrderSheet(providers: viewModel.providers) { order in
-                    guard let client = app.client else { return false }
-                    return await viewModel.arrange(client: client, order: order)
+                MagpieOrderSheet(
+                    title: String(localized: "Provider 顺序"),
+                    footerText: String(localized: "按住右侧手柄拖动调整顺序，决定 Provider 列表的展示与同族模型的优先次序。"),
+                    items: viewModel.providers.map { provider in
+                        var badges: [MagpieOrderItem.Badge] = []
+                        if provider.isOff {
+                            badges.append(.init(text: String(localized: "已停用"), tone: .amber))
+                        }
+                        return MagpieOrderItem(
+                            id: provider.id,
+                            title: provider.name,
+                            subtitle: provider.id,
+                            icon: provider.icon ?? provider.id,
+                            iconName: provider.name,
+                            badges: badges,
+                            isDimmed: provider.isOff
+                        )
+                    }
+                ) { order in
+                    guard let client = app.client else { return String(localized: "未连接到服务器") }
+                    let ok = await viewModel.arrange(client: client, order: order)
+                    return ok ? nil : (viewModel.errorMessage ?? String(localized: "保存顺序失败"))
                 }
             }
             .alert(
@@ -272,15 +469,85 @@ struct ProvidersView: View {
         }
     }
 
+    private func turnOffProvider(_ id: String, hours: Double) {
+        guard let client = app.client else { return }
+        Task {
+            await viewModel.setOffFor(client: client, id: id, hours: hours)
+        }
+    }
+
+    private func moveProvider(_ provider: ProviderDTO, toGroupID targetGroupID: String?) {
+        guard let client = app.client else { return }
+        var updated = viewModel.providerGroups
+        for i in updated.indices {
+            updated[i].members.removeAll { $0 == provider.id }
+            if targetGroupID == nil {
+                // 手动移出分组：凡是按正则会命中该 Provider 的分组，都记入 out
+                if updated[i].matches(providerID: provider.id, name: provider.name) {
+                    var outs = updated[i].out ?? []
+                    if !outs.contains(provider.id) { outs.append(provider.id) }
+                    updated[i].out = outs
+                }
+            } else if updated[i].id == targetGroupID {
+                updated[i].out?.removeAll { $0 == provider.id }
+                if !updated[i].matches(providerID: provider.id, name: provider.name) {
+                    updated[i].members.append(provider.id)
+                }
+            }
+        }
+        Task {
+            _ = await viewModel.saveProviderGroups(client: client, groups: updated)
+        }
+    }
+
     @ViewBuilder
-    private func providerContextMenu(_ provider: ProviderDTO) -> some View {
-        Button {
-            toggleProvider(provider.id, turnOn: provider.isOff)
-        } label: {
-            Label(
-                provider.isOff ? String(localized: "启用") : String(localized: "停用"),
-                systemImage: "power"
-            )
+    private func providerContextMenu(_ provider: ProviderDTO, currentGroupID: String?) -> some View {
+        if provider.isOff {
+            Button {
+                toggleProvider(provider.id, turnOn: true)
+            } label: {
+                Label(String(localized: "立即启用"), systemImage: "power")
+            }
+        } else {
+            Menu {
+                Button(String(localized: "一直停用（直到手动开启）")) {
+                    turnOffProvider(provider.id, hours: 0)
+                }
+                Button(String(localized: "停用 1 小时")) {
+                    turnOffProvider(provider.id, hours: 1)
+                }
+                Button(String(localized: "停用 1 天")) {
+                    turnOffProvider(provider.id, hours: 24)
+                }
+                Button(String(localized: "停用 7 天")) {
+                    turnOffProvider(provider.id, hours: 168)
+                }
+                Button(String(localized: "停用 30 天")) {
+                    turnOffProvider(provider.id, hours: 720)
+                }
+            } label: {
+                Label(String(localized: "停用…"), systemImage: "power")
+            }
+        }
+
+        if !viewModel.providerGroups.isEmpty {
+            Menu {
+                ForEach(viewModel.providerGroups) { g in
+                    if g.id != currentGroupID {
+                        Button(g.name) {
+                            moveProvider(provider, toGroupID: g.id)
+                        }
+                    }
+                }
+                if currentGroupID != nil {
+                    Divider()
+                    Button(String(localized: "移出分组")) {
+                        moveProvider(provider, toGroupID: nil)
+                    }
+                }
+            } label: {
+                Label(String(localized: "移至分组"), systemImage: "folder")
+            }
         }
 
         Button {
@@ -335,116 +602,88 @@ struct ProvidersView: View {
         .padding(.vertical, 10)
         .magpieCard(padding: 0, cornerRadius: 14)
     }
-}
 
-// MARK: - Provider 排序
-private struct ProviderOrderSheet: View {
-    let providers: [ProviderDTO]
-    let onSave: ([String]) async -> Bool
+    // MARK: - Antigravity 迁移至 agy-cli 提示卡片
+    @ViewBuilder
+    private func agyMoveBanner(idsSignature: String) -> some View {
+        let namedUsers = viewModel.agyMove.filter { !$0.isEmpty }
+        let hasAgyCLILogins = viewModel.providers.contains {
+            ($0.id == "agy-cli" || $0.accountAgent == "agy-cli") && !$0.accountLogins.isEmpty
+        }
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var items: [ProviderDTO] = []
-    @State private var working = false
-    @State private var errorMessage: String?
-    @State private var primed = false
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundStyle(MagpieTheme.accent)
+                Text(String(localized: "Antigravity 账号可迁移至 Antigravity (local agy CLI)"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(MagpieTheme.textPrimary)
+            }
 
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, provider in
-                        HStack(spacing: 10) {
-                            MagpieIconView(icon: provider.icon ?? provider.id, name: provider.name, size: 26, cornerRadius: 6)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(provider.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(MagpieTheme.textPrimary)
-                                Text(provider.id)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(MagpieTheme.textMuted)
-                            }
-                            Spacer()
-                            Button {
-                                move(index, by: -1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .foregroundStyle(index == 0 ? MagpieTheme.textMuted.opacity(0.3) : MagpieTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(index == 0)
-                            Button {
-                                move(index, by: 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .foregroundStyle(index == items.count - 1 ? MagpieTheme.textMuted.opacity(0.3) : MagpieTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(index == items.count - 1)
+            if let err = viewModel.agyMoveError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(MagpieTheme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                let userDesc = namedUsers.isEmpty
+                    ? String(localized: "\(viewModel.agyMove.count) 个账号")
+                    : namedUsers.joined(separator: "、")
+                Text(
+                    hasAgyCLILogins
+                        ? String(localized: "\(userDesc) 可直接保留登录态迁入。")
+                        : String(localized: "\(userDesc) 可直接保留登录态迁入。迁入后仍由本地 agy 运行，但请留意 Google 对外部调用账号的封控风险。")
+                )
+                    .font(.caption2)
+                    .foregroundStyle(MagpieTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    guard let client = app.client else { return }
+                    Task { await viewModel.moveToAgy(client: client) }
+                } label: {
+                    if viewModel.agyMoveBusy {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(String(localized: "正在安装 agy 并校验各账号…"))
                         }
-                    }
-                } footer: {
-                    Text(String(localized: "顺序决定 Provider 列表的展示与同族模型的优先次序。"))
-                }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(MagpieTheme.red)
+                    } else {
+                        Text(viewModel.agyMoveError != nil ? String(localized: "重试") : String(localized: "立即迁移"))
                     }
                 }
-            }
-            .navigationTitle(String(localized: "Provider 顺序"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "取消")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        save()
-                    } label: {
-                        if working {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text(String(localized: "保存")).fontWeight(.semibold)
-                        }
-                    }
-                    .disabled(working)
-                }
-            }
-            .onAppear {
-                guard !primed else { return }
-                primed = true
-                items = providers
-            }
-        }
-    }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(viewModel.agyMoveBusy)
 
-    private func move(_ index: Int, by offset: Int) {
-        let target = index + offset
-        guard items.indices.contains(index), items.indices.contains(target) else { return }
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            items.swapAt(index, target)
+                Button(String(localized: "暂不提示")) {
+                    agyMoveHiddenIDs = idsSignature
+                    viewModel.agyMoveError = nil
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .foregroundStyle(MagpieTheme.textMuted)
+                .disabled(viewModel.agyMoveBusy)
+            }
         }
-        MagpieHaptics.light()
-    }
-
-    private func save() {
-        working = true
-        errorMessage = nil
-        Task {
-            let ok = await onSave(items.map(\.id))
-            working = false
-            if ok { dismiss() } else { errorMessage = String(localized: "保存失败，请稍后再试。") }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .magpieCard(padding: 12)
     }
 }
 
 // MARK: - 原版风格 Provider 卡片
 private struct ProviderCard: View {
     let provider: ProviderDTO
-    var onToggle: (Bool) -> Void
+    var onTurnOn: () -> Void
+    var onTurnOffFor: (Double) -> Void
+
+    private var offUntilText: String? {
+        guard provider.isOff, let raw = provider.offUntil, !raw.isEmpty else { return nil }
+        return ProviderOffUntilFormat.resumeBadge(raw)
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -461,11 +700,27 @@ private struct ProviderCard: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(provider.name)
+                    Text(provider.shownName)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(provider.isOff ? MagpieTheme.textMuted : MagpieTheme.textPrimary)
 
-                    if provider.isOff {
+                    if let vendor = provider.vendorName, !vendor.isEmpty, vendor != provider.shownName {
+                        Text(vendor)
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.textMuted)
+                            .lineLimit(1)
+                    }
+
+                    if let backText = offUntilText {
+                        Text(backText)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(MagpieTheme.amber.opacity(0.14))
+                            .foregroundStyle(MagpieTheme.amber)
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                    } else if provider.isOff {
                         Text(String(localized: "已停用"))
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 6)
@@ -517,21 +772,73 @@ private struct ProviderCard: View {
 
             Spacer()
 
-            // 快捷开关
-            Button {
-                MagpieHaptics.light()
-                onToggle(provider.isOff)
-            } label: {
-                Image(systemName: provider.isOff ? "power.circle" : "power.circle.fill")
-                    .font(.system(size: 20))
-                    .foregroundStyle(provider.isOff ? MagpieTheme.textMuted : MagpieTheme.green)
+            // 快捷开关：已停用直接开启，已启用询问停用时长（对齐 upstream offfor.js）
+            if provider.isOff {
+                Button {
+                    MagpieHaptics.light()
+                    onTurnOn()
+                } label: {
+                    Image(systemName: "power.circle")
+                        .font(.system(size: 20))
+                        .foregroundStyle(MagpieTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Menu {
+                    Text(String(localized: "停用此供应商"))
+                    Button(String(localized: "一直停用（直到手动开启）")) {
+                        MagpieHaptics.light()
+                        onTurnOffFor(0)
+                    }
+                    Button(String(localized: "停用 1 小时")) {
+                        MagpieHaptics.light()
+                        onTurnOffFor(1)
+                    }
+                    Button(String(localized: "停用 1 天")) {
+                        MagpieHaptics.light()
+                        onTurnOffFor(24)
+                    }
+                    Button(String(localized: "停用 7 天")) {
+                        MagpieHaptics.light()
+                        onTurnOffFor(168)
+                    }
+                    Button(String(localized: "停用 30 天")) {
+                        MagpieHaptics.light()
+                        onTurnOffFor(720)
+                    }
+                } label: {
+                    Image(systemName: "power.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(MagpieTheme.green)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(MagpieTheme.textMuted)
         }
         .magpieLiquidCard(padding: 14, cornerRadius: 18)
+    }
+}
+
+enum ProviderOffUntilFormat {
+    static func resumeBadge(_ iso: String) -> String {
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime]
+        guard let date = f1.date(from: iso) ?? f2.date(from: iso) else {
+            return String(localized: "定时恢复")
+        }
+        let cal = Calendar.current
+        let df = DateFormatter()
+        if cal.isDateInToday(date) {
+            df.dateFormat = "HH:mm"
+        } else {
+            df.dateFormat = "MM/dd HH:mm"
+        }
+        let timeStr = df.string(from: date)
+        return String(localized: "\(timeStr) 恢复使用")
     }
 }

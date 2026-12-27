@@ -8,6 +8,8 @@ final class MemoryViewModel {
     var data: MemoryResponseDTO?
     var distill: MemoryDistillDTO?
     var semantic: MemorySemanticDTO?
+    var claudeMem: ClaudeMemStatusDTO?
+    var claudeMemNotice: String?
     var stats: MemoryStatsDTO?
     var statsDays = 7
     var isLoadingStats = false
@@ -65,6 +67,13 @@ final class MemoryViewModel {
 
     func setStatus(client: MagpieAPIClient, id: String, status: String) async {
         await post(client, path: "/api/memory", body: ["id": id, "status": status])
+    }
+
+    /// 批量更新记忆状态（`POST /api/memory/status`，如将待确认候选一键批准为 active）。
+    @discardableResult
+    func batchSetStatus(client: MagpieAPIClient, ids: [String], status: String) async -> Bool {
+        guard !ids.isEmpty else { return false }
+        return await post(client, path: "/api/memory/status", body: ["ids": ids, "status": status])
     }
 
     func togglePin(client: MagpieAPIClient, memory: MemoryDTO) async {
@@ -139,6 +148,33 @@ final class MemoryViewModel {
         await postDistill(client, path: "/api/memory/distill/stop")
     }
 
+    // MARK: - 记忆整理（Dream）
+
+    func setDream(client: MagpieAPIClient, on: Bool) async {
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        do {
+            struct Body: Encodable { let on: Bool }
+            distill = try await client.send(
+                .post("/api/memory/dream", body: Body(on: on)),
+                as: MemoryDistillDTO.self
+            )
+            MagpieHaptics.light()
+        } catch {
+            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    func runDream(client: MagpieAPIClient) async {
+        await postDistill(client, path: "/api/memory/dream/run")
+    }
+
+    func undoDream(client: MagpieAPIClient) async {
+        await postDistill(client, path: "/api/memory/dream/undo")
+        await load(client: client)
+    }
+
     private func postDistill(_ client: MagpieAPIClient, path: String) async {
         isSaving = true
         defer { isSaving = false }
@@ -190,6 +226,35 @@ final class MemoryViewModel {
         guard let path = comps.string else { return }
         if let res = try? await client.send(.get(path), as: MemoryRankDTO.self) {
             rankedIDs = res.ids ?? []
+        }
+    }
+
+    // MARK: - Claude Mem 导入
+
+    func loadClaudeMem(client: MagpieAPIClient) async {
+        if let res = try? await client.send(.get("/api/memory/claudemem"), as: ClaudeMemStatusDTO.self) {
+            claudeMem = res
+        }
+    }
+
+    func importClaudeMem(client: MagpieAPIClient) async {
+        isSaving = true
+        errorMessage = nil
+        claudeMemNotice = nil
+        defer { isSaving = false }
+        do {
+            let res = try await client.send(
+                Endpoint.post("/api/memory/claudemem"),
+                as: ClaudeMemImportResponseDTO.self,
+                timeout: 60
+            )
+            await load(client: client)
+            await loadClaudeMem(client: client)
+            let count = res.imported ?? 0
+            claudeMemNotice = String(localized: "已从 claude-mem 导入 \(count) 条新记忆至待审核。")
+            MagpieHaptics.success()
+        } catch {
+            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
         }
     }
 

@@ -10,12 +10,15 @@ struct LibraryMarketSheet: View {
 
     @State private var kind = "skills"
     @State private var searchText = ""
+    @State private var installTargetDir = ""
     @State private var installingID: String?
     @State private var serverFormItem: LibraryMarketItemDTO?
+    @State private var pendingWarningInstall: (item: LibraryMarketItemDTO, values: [String: String], warnings: [LibraryHeldUpdateDTO])?
     @State private var errorMessage: String?
     @State private var primed = false
 
     private var items: [LibraryMarketItemDTO] { viewModel.marketItems }
+    private var projects: [LibraryProjectDTO] { viewModel.library?.projects ?? [] }
 
     var body: some View {
         NavigationStack {
@@ -64,6 +67,36 @@ struct LibraryMarketSheet: View {
                 )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
+
+                if kind == "skills", !projects.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder")
+                            .font(.caption)
+                            .foregroundStyle(MagpieTheme.accent)
+                        Text(String(localized: "安装到"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(MagpieTheme.textSecondary)
+                        Spacer()
+                        Picker(String(localized: "安装到"), selection: $installTargetDir) {
+                            Text(String(localized: "全部 Agent（用户级）")).tag("")
+                            ForEach(projects) { project in
+                                Text(project.displayName).tag(project.dir)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .tint(MagpieTheme.accent)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(MagpieTheme.card.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(MagpieTheme.borderSubtle, lineWidth: 0.8)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                }
 
                 if let error = viewModel.marketError ?? errorMessage {
                     Text(error)
@@ -116,6 +149,27 @@ struct LibraryMarketSheet: View {
                 MarketServerInputsSheet(item: item) { values in
                     await install(item, values: values)
                 }
+            }
+            .alert(
+                pendingWarningTitle,
+                isPresented: Binding(
+                    get: { pendingWarningInstall != nil },
+                    set: { if !$0 { pendingWarningInstall = nil; viewModel.pendingWarnings = [] } }
+                )
+            ) {
+                Button(String(localized: "仍然安装"), role: .destructive) {
+                    guard let pending = pendingWarningInstall else { return }
+                    let seen = pending.warnings.compactMap(\.seen).filter { !$0.isEmpty }.joined(separator: ",")
+                    pendingWarningInstall = nil
+                    viewModel.pendingWarnings = []
+                    Task { _ = await install(pending.item, values: pending.values, seen: seen) }
+                }
+                Button(String(localized: "取消"), role: .cancel) {
+                    pendingWarningInstall = nil
+                    viewModel.pendingWarnings = []
+                }
+            } message: {
+                Text(pendingWarningMessage)
             }
         }
     }
@@ -219,16 +273,50 @@ struct LibraryMarketSheet: View {
         }
     }
 
-    private func install(_ item: LibraryMarketItemDTO, values: [String: String]) async -> Bool {
+    private var pendingWarningTitle: String {
+        guard let pending = pendingWarningInstall else { return String(localized: "安全警告") }
+        if pending.warnings.count == 1, let first = pending.warnings.first {
+            return String(localized: "仍然安装 \(first.name)？")
+        }
+        return String(localized: "仍有 \(pending.warnings.count) 项安全警告，继续安装？")
+    }
+
+    private var pendingWarningMessage: String {
+        guard let pending = pendingWarningInstall else { return "" }
+        let lines = pending.warnings.map { item -> String in
+            let count = item.report?.findings.count ?? 0
+            return count > 0
+                ? String(localized: "\(item.name)：检测到 \(count) 条安全发现")
+                : item.name
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func install(_ item: LibraryMarketItemDTO, values: [String: String], seen: String? = nil) async -> Bool {
         guard let client = app.client else { return false }
         installingID = item.displayName
         defer { installingID = nil }
         let agents = viewModel.activeAgents.map(\.id)
         let ok: Bool
         if kind == "skills" {
-            ok = await viewModel.installMarketSkill(client: client, item: item, agents: agents)
+            let targetDir = installTargetDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            let skillAgents = targetDir.isEmpty
+                ? agents
+                : viewModel.projectSkillAgents.map(\.id)
+            ok = await viewModel.installMarketSkill(
+                client: client,
+                item: item,
+                agents: skillAgents,
+                dir: targetDir.isEmpty ? nil : targetDir,
+                seen: seen
+            )
         } else if kind == "claude" {
-            ok = await viewModel.installMarketClaudePlugin(client: client, item: item, agents: agents)
+            ok = await viewModel.installMarketClaudePlugin(
+                client: client,
+                item: item,
+                agents: agents,
+                seen: seen
+            )
         } else {
             ok = await viewModel.installMarketServer(
                 client: client,
@@ -239,6 +327,8 @@ struct LibraryMarketSheet: View {
         }
         if ok {
             serverFormItem = nil
+        } else if !viewModel.pendingWarnings.isEmpty {
+            pendingWarningInstall = (item: item, values: values, warnings: viewModel.pendingWarnings)
         } else {
             errorMessage = viewModel.marketError
         }

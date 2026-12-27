@@ -88,7 +88,11 @@ final class StateDecodingTests: XCTestCase {
             let apiError = APIError.from(decodingError: error)
             let desc = apiError.errorDescription ?? ""
             XCTAssertTrue(desc.contains("count"), "应包含出错字段 count，实际为: \(desc)")
-            XCTAssertTrue(desc.contains("数据解析失败"), "应包含数据解析失败前缀")
+            if case .decoding(let detail) = apiError {
+                XCTAssertEqual(desc, String(localized: "数据解析失败：\(detail)"), "应包含本地化的数据解析失败前缀")
+            } else {
+                XCTFail("应返回 APIError.decoding，实际为: \(apiError)")
+            }
         }
     }
 

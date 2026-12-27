@@ -15,17 +15,21 @@ struct SessionDTO: Codable, Sendable, Identifiable, Hashable {
     var cacheRead: Int? = nil
     var cacheWrite: Int? = nil
     var last: String? = nil
+    /// 代理行是否永久删除（如 OpenCode CLI 永久删除）与历史记录数。
+    var permanent: Bool? = nil
+    var history: Int? = nil
     /// 官方 Carry：这段会话可以转换成的其他 Agent 会话。
     var carry: [SessionCarryDTO]? = nil
     /// 子代理列表及包含全部子代理在内的完整用量汇总（`whole`）。
     var subagents: [SessionSubagentItemDTO]? = nil
     var whole: SessionWholeDTO? = nil
+    var labels: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, name, icon, title, cwd, resume, cost, input, output
         case cacheRead = "cache_read"
         case cacheWrite = "cache_write"
-        case last, carry, subagents, whole
+        case last, carry, subagents, whole, permanent, history, labels
     }
 
     var displayTitle: String {

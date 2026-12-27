@@ -228,6 +228,7 @@ struct LibraryPiSection: View {
 
 // MARK: - billion-context（`/api/library/bili`）
 struct LibraryBiliSection: View {
+    var onOpenSettings: (() -> Void)? = nil
     @Environment(AppModel.self) private var app
     @Environment(PiRTKViewModel.self) private var viewModel
 
@@ -263,6 +264,15 @@ struct LibraryBiliSection: View {
                             .buttonStyle(.plain)
                             .foregroundStyle(MagpieTheme.accent)
                             .disabled(viewModel.isWorking)
+                        } else if bili.path != nil, let onOpenSettings {
+                            Button {
+                                onOpenSettings()
+                            } label: {
+                                Label(String(localized: "压缩设置"), systemImage: "slider.horizontal.3")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         } else if let path = bili.path, !path.isEmpty {
                             Text(path)
                                 .font(.system(size: 9.5, design: .monospaced))
@@ -556,5 +566,111 @@ struct LibraryRTKSection: View {
         Rectangle()
             .fill(MagpieTheme.borderSubtle)
             .frame(width: 1, height: 22)
+    }
+}
+
+/// Library › 浏览器扩展（`/api/library/browser` & `/setup`）。
+struct LibraryBrowserSection: View {
+    @Environment(AppModel.self) private var app
+    @Environment(PiRTKViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(spacing: 14) {
+            if let st = viewModel.browserState {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "safari.fill")
+                            .font(.title3)
+                            .foregroundStyle(st.connected == true ? MagpieTheme.green : MagpieTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: "Magpie 浏览器扩展"))
+                                .font(.headline)
+                                .foregroundStyle(MagpieTheme.textPrimary)
+                            Text(st.version.map { "v\($0)" } ?? "—")
+                                .font(.caption2)
+                                .foregroundStyle(MagpieTheme.textMuted)
+                        }
+                        Spacer()
+                        MagpieStatusChip(
+                            text: st.connected == true ? String(localized: "已连接") : String(localized: "未连接"),
+                            color: st.connected == true ? MagpieTheme.green : MagpieTheme.amber
+                        )
+                    }
+
+                    if let browser = st.browser, !browser.isEmpty {
+                        LabeledContent(String(localized: "浏览器")) {
+                            Text(browser).font(.caption)
+                        }
+                    }
+                    if let extVer = st.extension, !extVer.isEmpty {
+                        LabeledContent(String(localized: "已加载版本")) {
+                            Text("v\(extVer)").font(.caption)
+                        }
+                    }
+                    if let dir = st.dir, !dir.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(localized: "扩展目录"))
+                                .font(.caption2)
+                                .foregroundStyle(MagpieTheme.textMuted)
+                            Text(dir)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.textSecondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    if st.outdated == true {
+                        Text(String(localized: "浏览器中运行的扩展版本落后于当前 magpie，请在 chrome://extensions 中点击重新加载。"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.amber)
+                    } else if st.away == true {
+                        Text(String(localized: "检测到当前为远程或容器环境，可在桌面浏览器访问 magpie Web 下载预配置扩展压缩包。"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.textSecondary)
+                    }
+
+                    if let revErr = st.revealError, !revErr.isEmpty {
+                        Text(revErr)
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.amber)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            guard let client = app.client else { return }
+                            Task { await viewModel.setupBrowser(client: client) }
+                        } label: {
+                            Label(
+                                st.written == true ? String(localized: "重新写入并定位目录") : String(localized: "写入扩展目录"),
+                                systemImage: "folder.badge.plus"
+                            )
+                            .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(viewModel.isWorking)
+
+                        Button {
+                            guard let client = app.client else { return }
+                            Task { await viewModel.loadBrowser(client: client) }
+                        } label: {
+                            Label(String(localized: "刷新状态"), systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .magpieCard(padding: 14, cornerRadius: 18)
+            } else {
+                ProgressView(String(localized: "读取浏览器扩展状态…"))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+            }
+        }
+        .task {
+            guard let client = app.client else { return }
+            await viewModel.loadBrowser(client: client)
+        }
     }
 }

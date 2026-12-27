@@ -13,6 +13,8 @@ struct MemoryResponseDTO: Codable, Sendable {
     /// 读取记忆摘要的 Agent id 列表。
     var agents: [String]?
     var suggestions: [MemorySuggestionDTO]?
+    /// 全局生效的记忆分类。
+    var globalKinds: [String]?
     /// 服务端可能附带的问题说明（如存储不可用）。
     var problem: String?
 }
@@ -159,7 +161,12 @@ struct MemoryDistillDTO: Codable, Sendable, Hashable {
     var days: Int?
     var ranges: [Int]?
     var running: Bool?
+    var canRunHere: Bool?
     var dreaming: Bool?
+    var dream: Bool?
+    var dreamLast: String?
+    var dreamError: String?
+    var dreamUndo: Bool?
     var doing: Int?
     var of: Int?
     /// 尚未读取的会话数。
@@ -170,7 +177,8 @@ struct MemoryDistillDTO: Codable, Sendable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case on, model, models, auto, effort, effortNow, efforts, days, ranges
-        case running, dreaming, doing, of, left, last, added, error
+        case running, canRunHere, dreaming, dream, dreamLast, dreamError, dreamUndo
+        case doing, of, left, last, added, error
     }
 
     init(from decoder: Decoder) throws {
@@ -185,7 +193,12 @@ struct MemoryDistillDTO: Codable, Sendable, Hashable {
         self.days = try? c.decodeIfPresent(Int.self, forKey: .days)
         self.ranges = try? c.decodeIfPresent([Int].self, forKey: .ranges)
         self.running = try? c.decodeIfPresent(Bool.self, forKey: .running)
+        self.canRunHere = try? c.decodeIfPresent(Bool.self, forKey: .canRunHere)
         self.dreaming = try? c.decodeIfPresent(Bool.self, forKey: .dreaming)
+        self.dream = try? c.decodeIfPresent(Bool.self, forKey: .dream)
+        self.dreamLast = try? c.decodeIfPresent(String.self, forKey: .dreamLast)
+        self.dreamError = try? c.decodeIfPresent(String.self, forKey: .dreamError)
+        self.dreamUndo = try? c.decodeIfPresent(Bool.self, forKey: .dreamUndo)
         self.doing = try? c.decodeIfPresent(Int.self, forKey: .doing)
         self.of = try? c.decodeIfPresent(Int.self, forKey: .of)
         self.left = try? c.decodeIfPresent(Int.self, forKey: .left)
@@ -263,4 +276,35 @@ enum MemoryKind: String, CaseIterable, Identifiable {
         case .episode: return "clock.arrow.circlepath"
         }
     }
+}
+
+/// `GET /api/memory/claudemem` 响应体（`claudeMemView`）。
+struct ClaudeMemStatusDTO: Codable, Sendable, Hashable {
+    var found: Bool
+    var newCount: Int
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case found
+        case newCount = "new"
+        case error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.found = (try? c.decode(Bool.self, forKey: .found)) ?? false
+        self.newCount = (try? c.decode(Int.self, forKey: .newCount)) ?? 0
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// `POST /api/memory/claudemem` 响应体：包含更新后的 `MemoryResponseDTO` 字段与 `imported` 数量。
+struct ClaudeMemImportResponseDTO: Codable, Sendable {
+    var memories: [MemoryDTO]?
+    var projects: [String: MemoryProjectDTO]?
+    var suggestions: [MemorySuggestionDTO]?
+    var digest: Bool?
+    var digestOmitWhy: Bool?
+    var problem: String?
+    var imported: Int?
 }

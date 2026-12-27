@@ -10,6 +10,8 @@ struct PluginsResponseDTO: Codable, Sendable {
     var registry: PluginRegistryDTO?
     var leftovers: [PluginLeftoverDTO]?
     var jsRoutings: [JSRoutingDTO]?
+    /// 各插件当前正在等待响应的 registry/git 主机（`spec -> host`）。
+    var waiting: [String: String]?
     var error: String?
 
     init(
@@ -21,6 +23,7 @@ struct PluginsResponseDTO: Codable, Sendable {
         registry: PluginRegistryDTO? = nil,
         leftovers: [PluginLeftoverDTO]? = nil,
         jsRoutings: [JSRoutingDTO]? = nil,
+        waiting: [String: String]? = nil,
         error: String? = nil
     ) {
         self.plugins = plugins
@@ -31,6 +34,7 @@ struct PluginsResponseDTO: Codable, Sendable {
         self.registry = registry
         self.leftovers = leftovers
         self.jsRoutings = jsRoutings
+        self.waiting = waiting
         self.error = error
     }
 
@@ -44,11 +48,12 @@ struct PluginsResponseDTO: Codable, Sendable {
         self.registry = try? container.decodeIfPresent(PluginRegistryDTO.self, forKey: .registry)
         self.leftovers = try? container.decodeIfPresent([PluginLeftoverDTO].self, forKey: .leftovers)
         self.jsRoutings = try? container.decodeIfPresent([JSRoutingDTO].self, forKey: .jsRoutings)
+        self.waiting = try? container.decodeIfPresent([String: String].self, forKey: .waiting)
         self.error = try? container.decodeIfPresent(String.self, forKey: .error)
     }
 
     enum CodingKeys: String, CodingKey {
-        case plugins, bun, bunVersion, mirror, picker, registry, leftovers, jsRoutings, error
+        case plugins, bun, bunVersion, mirror, picker, registry, leftovers, jsRoutings, waiting, error
     }
 }
 
@@ -92,6 +97,10 @@ struct PluginEntryDTO: Codable, Sendable, Identifiable, Hashable {
     var isGateway: Bool?
     var isMiddleware: Bool?
     var isAgent: Bool?
+    var isPage: Bool?
+    var isPrivacy: Bool?
+    var hooks: Bool?
+    var readsSkills: Bool?
     var packageName: String?
     var serves: [String]?
     var moved: [String]?
@@ -101,6 +110,22 @@ struct PluginEntryDTO: Codable, Sendable, Identifiable, Hashable {
     var gatewayOnly: Bool?
     var middlewareOnly: Bool?
     var inMagpieOnly: Bool?
+    /// 自动更新当前实际状态（禁用时为 false）、用户偏好与版本锁定标记。
+    var auto: Bool?
+    var autoWanted: Bool?
+    var pinned: Bool?
+    /// 30 天未用 / 未登录提示（`pluginIdleJSON`）。
+    var idle: PluginIdleDTO?
+    /// 封号风险声明（`risk` / `riskNote`）。
+    var risk: Bool?
+    var riskNote: String?
+    /// 恶意软件安全公告阻断标记（`plugin.Malware`）。
+    var malware: PluginMalwareDTO?
+    /// 供应商申请 API Key 的链接（部分订阅插件返回）。
+    var keysUrl: String?
+    var autoUpdated: PluginUpdatedDTO?
+    var clashes: [PluginClashDTO]?
+    var panelReads: [String]?
     /// 插件的运行选项（`/api/plugins/options`）。
     var options: JSONValue?
     /// 其包建议的示例选项。
@@ -128,10 +153,51 @@ struct PluginEntryDTO: Codable, Sendable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case spec, name, ownName, version, latest, icon, error, off, providers, tools
-        case isGateway, isMiddleware, isAgent, packageName = "package", serves, moved, commit, head, named
-        case gatewayOnly, middlewareOnly, inMagpieOnly
+        case isGateway, isMiddleware, isAgent, isPage, isPrivacy, hooks, readsSkills
+        case packageName = "package", serves, moved, commit, head, named
+        case gatewayOnly, middlewareOnly, inMagpieOnly, auto, autoWanted, pinned, idle, risk, riskNote, malware, keysUrl
+        case autoUpdated, clashes, panelReads
         case options, optionsExample
     }
+}
+
+/// 插件 30 天未使用或未登录状态（`pluginIdleJSON`）。
+struct PluginIdleDTO: Codable, Sendable, Hashable {
+    var reason: String?
+    var days: Int?
+    var lastUsed: String?
+}
+
+/// `GET /api/plugins/scan` 单插件或汇总扫描结果。
+struct PluginScanSummaryDTO: Codable, Sendable, Hashable {
+    var warns: Int?
+    var notes: Int?
+    var more: Int?
+    var off: Bool?
+}
+
+/// 被上游安全公告标记为恶意软件的插件包信息（`plugin.Malware`）。
+struct PluginMalwareDTO: Codable, Sendable, Hashable {
+    var package: String
+    var version: String
+    var id: String?
+    var url: String?
+    var title: String?
+
+    var referenceLabel: String {
+        if let id, !id.isEmpty { return id }
+        return url ?? ""
+    }
+}
+
+/// 插件声明的冲突警告（`pluginClashJSON`）。
+struct PluginClashDTO: Codable, Sendable, Identifiable, Hashable {
+    var kind: String?
+    var name: String?
+    var other: String?
+    var note: String?
+
+    var id: String { "\(kind ?? "")|\(name ?? "")|\(other ?? "")" }
 }
 
 /// 插件所暴露的 MCP 工具定义
@@ -180,6 +246,11 @@ struct PluginListingDTO: Codable, Sendable, Identifiable {
     var kind: String?
     var summary: [String: String]?
     var npm: PluginNPMDTO?
+    var homepage: String?
+    var stars: Int?
+    var risk: Bool?
+    var riskNote: String?
+    var malware: PluginMalwareDTO?
 
     var id: String { packageName }
 
@@ -192,18 +263,45 @@ struct PluginListingDTO: Codable, Sendable, Identifiable {
         return ""
     }
 
+    /// 对齐上游 `riskmark.js` 的安装前封号风险提示：内置已知插件即使服务端未返回 `risk: true` 也标注风险。
+    private static let knownRiskyPackages: [String: String] = [
+        "opencode-teleagent-auth": String(localized: "TeleAgent 曾封禁通过插件反代使用的账号，请使用可承受损失的账号。"),
+        "@johorion/magpie-teleagent": String(localized: "TeleAgent 曾封禁通过插件反代使用的账号，请使用可承受损失的账号。"),
+        "@magpie-community/opencode-agy-cli-auth": String(localized: "Google 可能封禁在其他 Agent 中使用的 Antigravity 账号，请使用可承受损失的账号。"),
+        "@magpie-community/opencode-agy-tui-auth": String(localized: "Google 可能封禁在其他 Agent 中使用的 Antigravity 账号，请使用可承受损失的账号。"),
+        "@magpie-community/opencode-commandcode-auth": String(localized: "Go 计划通过非公开接口接入，可能被视为违反条款而封号，请使用可承受损失的账号。"),
+        "@magpie-community/opencode-factory-auth": String(localized: "Factory 仅向自家 Droid CLI 提供该服务，模拟客户端调用可能触发封号。"),
+        "@magpie-community/opencode-mimo-auth": String(localized: "小米仅向自家 MiMo 应用提供该服务，模拟客户端调用可能触发封号。"),
+        "@magpie-community/opencode-qoder-auth": String(localized: "Qoder 无公开 API，模拟桌面端签名请求可能被视为第三方调用而封号。"),
+        "@magpie-community/opencode-workbuddy-auth": String(localized: "腾讯可能封禁在 WorkBuddy 之外使用的账号，请使用可承受损失的账号。"),
+        "@magpie-community/opencode-zcode-auth": String(localized: "智谱可能封禁在 ZCode 应用之外使用的 Start Plan 账号（405 / 3012）。"),
+        "@magpie-community/opencode-zed-auth": String(localized: "Zed 仅向自家编辑器提供该模型服务，模拟编辑器请求可能触发封号。")
+    ]
+
+    var effectiveRiskNote: String? {
+        if let known = Self.knownRiskyPackages[packageName] { return known }
+        if risk == true {
+            if let riskNote, !riskNote.isEmpty { return riskNote }
+            return String(localized: "插件作者提示该服务商可能封禁在官方应用外使用的账号。")
+        }
+        return nil
+    }
+
     var kindLabel: String? {
         switch kind {
         case "middleware": return String(localized: "网关中间件")
         case "agent": return String(localized: "Agent")
         case "tools": return String(localized: "工具")
         case "page": return String(localized: "页面")
+        case "privacy": return String(localized: "隐私模型")
+        case "hooks": return String(localized: "Hooks")
         default: return nil
         }
     }
 
     enum CodingKeys: String, CodingKey {
         case packageName = "package", name, icon, providers, community, replaces, kind, summary, npm
+        case homepage, stars, risk, riskNote, malware
     }
 }
 
@@ -329,4 +427,77 @@ struct PluginChangesResponseDTO: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey { case changes }
+}
+
+/// 内置插件状态（`GET/POST /api/plugins/builtin`）。
+struct BuiltinPluginDTO: Codable, Sendable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var sub: String?
+    var on: Bool
+    var chosen: Bool?
+    var state: String?
+    var why: String?
+    var inUse: Int?
+    var use: String?
+    var broken: String?
+    var searches: [String]?
+}
+
+/// 插件社区用户数与点赞数（`GET /api/plugins/counts`）。
+struct PluginStatCountDTO: Codable, Sendable, Hashable {
+    var users: Int?
+    var likes: Int?
+}
+
+struct PluginCountsResponseDTO: Codable, Sendable {
+    var plugins: [String: PluginStatCountDTO]?
+    var servers: [String: PluginStatCountDTO]?
+    var liked: [String]?
+    var error: String?
+}
+
+/// 插件提供的自定义页面（`GET /api/plugin-pages`）。
+struct PluginPageDTO: Codable, Sendable, Identifiable, Hashable {
+    var spec: String
+    var name: String
+    var key: String
+    var title: String
+    var titles: [String: String]?
+    var url: String
+    var icon: String?
+    var replaces: String?
+    var reads: [String]?
+    var service: String?
+    var keepAlive: Bool?
+    var hooks: Bool?
+
+    var id: String { key.isEmpty ? spec : key }
+
+    var displayTitle: String {
+        if let zh = titles?["zh"], !zh.isEmpty { return zh }
+        if !title.isEmpty { return title }
+        return name
+    }
+}
+
+/// 插件嵌入到现有页面插槽的面板（`GET /api/plugin-panels`）。
+struct PluginPanelDTO: Codable, Sendable, Identifiable, Hashable {
+    var spec: String
+    var name: String
+    var key: String
+    var slot: String
+    var title: String
+    var titles: [String: String]?
+    var url: String
+    var reads: [String]?
+    var providers: [String]?
+
+    var id: String { key.isEmpty ? "\(spec)|\(slot)" : key }
+
+    var displayTitle: String {
+        if let zh = titles?["zh"], !zh.isEmpty { return zh }
+        if !title.isEmpty { return title }
+        return name
+    }
 }

@@ -15,6 +15,9 @@ struct AgentsView: View {
     @State private var renamingProfile: String?
     @State private var renameProfileText = ""
     @State private var showingAgentOrder = false
+    @State private var showingCLIManager = false
+    @State private var showingRemoteAgents = false
+    @State private var showingAddClaudeFolder = false
     @State private var showingServers = false
     @AppStorage("magpie_hide_unwired_agents") private var hideUnwired = false
     @State private var navPath = NavigationPath()
@@ -37,6 +40,27 @@ struct AgentsView: View {
                         .foregroundStyle(MagpieTheme.red)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .magpieCard()
+                    }
+
+                    // MARK: - CLI 落后更新提示条
+                    if let behind = app.state?.cliBehind, !behind.isEmpty {
+                        Button {
+                            showingCLIManager = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .foregroundStyle(MagpieTheme.amber)
+                                Text(String(localized: "检测到 CLI 版本（\(behind)）落后于服务端"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(MagpieTheme.textPrimary)
+                                Spacer()
+                                Text(String(localized: "查看升级"))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(MagpieTheme.accent)
+                            }
+                            .magpieCard(padding: 12)
+                        }
+                        .buttonStyle(.plain)
                     }
 
                     // MARK: - Profiles 快照方案横滑栏（对齐原版）
@@ -69,7 +93,10 @@ struct AgentsView: View {
                                             },
                                             onDisconnectOffline: {
                                                 disconnectOffline(agent)
-                                            }
+                                            },
+                                            onAddClaudeFolder: agent.id == "claude" ? {
+                                                showingAddClaudeFolder = true
+                                            } : nil
                                         )
                                     }
                                     .matchedTransitionSource(id: agent.id, in: zoomNamespace)
@@ -129,6 +156,7 @@ struct AgentsView: View {
                 await app.refresh()
                 if let client = app.client {
                     await viewModel.loadPanels(client: client)
+                    await viewModel.loadDrifts(client: client)
                 }
             }
             .task {
@@ -174,6 +202,31 @@ struct AgentsView: View {
                         }
                         .disabled(isRescanning)
                         Button {
+                            showingCLIManager = true
+                        } label: {
+                            Label(String(localized: "CLI 版本与安装…"), systemImage: "terminal.fill")
+                        }
+                        Button {
+                            showingRemoteAgents = true
+                        } label: {
+                            Label(String(localized: "其他电脑上的 Agent…"), systemImage: "desktopcomputer")
+                        }
+                        Button {
+                            if let client = app.client {
+                                Task { await viewModel.loadDrifts(client: client) }
+                            }
+                        } label: {
+                            Label(String(localized: "立即检查配置漂移"), systemImage: "stethoscope")
+                        }
+                        Divider()
+                        if agents.contains(where: { $0.id == "claude" }) {
+                            Button {
+                                showingAddClaudeFolder = true
+                            } label: {
+                                Label(String(localized: "添加另一个 Claude Code…"), systemImage: "folder.badge.plus")
+                            }
+                        }
+                        Button {
                             showingAgentOrder = true
                         } label: {
                             Label(String(localized: "调整 Agent 顺序…"), systemImage: "arrow.up.arrow.down")
@@ -216,9 +269,30 @@ struct AgentsView: View {
                 }
             }
             .sheet(isPresented: $showingAgentOrder) {
-                AgentOrderSheet(agents: agents) { order in
+                MagpieOrderSheet(
+                    title: String(localized: "Agent 顺序"),
+                    footerText: String(localized: "按住右侧手柄拖动调整顺序，决定 Agents 页与菜单栏面板的展示顺序。"),
+                    items: agents.map { agent in
+                        MagpieOrderItem(
+                            id: agent.id,
+                            title: agent.name,
+                            subtitle: agent.id,
+                            icon: agent.icon,
+                            iconName: agent.name
+                        )
+                    }
+                ) { order in
                     await arrangeAgents(order)
                 }
+            }
+            .sheet(isPresented: $showingCLIManager) {
+                AgentCLIManagerSheet(viewModel: viewModel)
+            }
+            .sheet(isPresented: $showingRemoteAgents) {
+                RemoteAgentsSheet(viewModel: viewModel)
+            }
+            .sheet(isPresented: $showingAddClaudeFolder) {
+                ClaudeFolderAddSheet(viewModel: viewModel)
             }
             .sheet(isPresented: $showingServers) {
                 ServerSwitcherSheet()
@@ -226,21 +300,23 @@ struct AgentsView: View {
         }
     }
 
-    private func arrangeAgents(_ order: [String]) async -> Bool {
-        guard let client = app.client else { return false }
+    private func arrangeAgents(_ order: [String]) async -> String? {
+        guard let client = app.client else { return String(localized: "未连接到服务器") }
         do {
-            struct Body: Encodable { let order: [String] }
-            let data = try await client.sendData(try Endpoint.post("/api/agents/arrange", body: Body(order: order)))
-            if let newState = try? JSONDecoder().decode(StateDTO.self, from: data) {
-                app.apply(newState)
+            let body = AgentArrangeRequest(order: order, preserving: app.state?.settings)
+            let data = try await client.sendData(try Endpoint.post("/api/agents/arrange", body: body))
+            if let updatedSettings = try? JSONDecoder().decode(SettingsDTO.self, from: data) {
+                app.syncSettings(updatedSettings)
+                app.applyAgentOrder(updatedSettings.agentOrder ?? order)
             } else {
                 await app.refresh()
             }
             MagpieHaptics.success()
-            return true
+            return nil
         } catch {
-            actionError = APIError.message(for: error)
-            return false
+            let message = APIError.message(for: error)
+            actionError = message
+            return message
         }
     }
 
@@ -321,13 +397,20 @@ struct AgentsView: View {
                                     Text(winTitle)
                                         .font(.system(size: 10))
                                         .foregroundStyle(MagpieTheme.textMuted)
-                                    ProgressView(value: window.percentUsed, total: 100)
-                                        .tint(window.percentUsed > 80 ? MagpieTheme.red : MagpieTheme.accent)
-                                    if window.isCreditCount, let left = window.leftAmount {
+                                    if let walletText = window.formattedWalletBalance {
+                                        Spacer()
+                                        Text(walletText)
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(MagpieTheme.green)
+                                    } else if window.isCreditCount, let left = window.leftAmount {
+                                        ProgressView(value: window.percentUsed, total: 100)
+                                            .tint(window.percentUsed > 80 ? MagpieTheme.red : MagpieTheme.accent)
                                         Text(String(localized: "可用 \(QuotaFormat.amount(left))"))
                                             .font(.system(size: 9.5, design: .monospaced))
                                             .foregroundStyle(MagpieTheme.textMuted)
                                     } else {
+                                        ProgressView(value: min(window.percentUsed, 100), total: 100)
+                                            .tint(window.percentUsed > 80 ? MagpieTheme.red : MagpieTheme.accent)
                                         Text(window.percentText)
                                             .font(.system(size: 9.5, design: .monospaced))
                                             .foregroundStyle(MagpieTheme.textMuted)
@@ -680,110 +763,6 @@ struct AgentsView: View {
     }
 }
 
-// MARK: - Agent 排序
-private struct AgentOrderSheet: View {
-    let agents: [AgentDTO]
-    let onSave: ([String]) async -> Bool
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var items: [AgentDTO] = []
-    @State private var working = false
-    @State private var errorMessage: String?
-    @State private var primed = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, agent in
-                        HStack(spacing: 10) {
-                            MagpieIconView(icon: agent.icon, name: agent.name, size: 26, cornerRadius: 6)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(agent.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(MagpieTheme.textPrimary)
-                                Text(agent.id)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(MagpieTheme.textMuted)
-                            }
-                            Spacer()
-                            Button {
-                                move(index, by: -1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .foregroundStyle(index == 0 ? MagpieTheme.textMuted.opacity(0.3) : MagpieTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(index == 0)
-                            Button {
-                                move(index, by: 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .foregroundStyle(index == items.count - 1 ? MagpieTheme.textMuted.opacity(0.3) : MagpieTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(index == items.count - 1)
-                        }
-                    }
-                } footer: {
-                    Text(String(localized: "顺序即 Agents 页与菜单栏面板的展示顺序。"))
-                }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(MagpieTheme.red)
-                    }
-                }
-            }
-            .navigationTitle(String(localized: "Agent 顺序"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "取消")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        save()
-                    } label: {
-                        if working {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text(String(localized: "保存")).fontWeight(.semibold)
-                        }
-                    }
-                    .disabled(working)
-                }
-            }
-            .onAppear {
-                guard !primed else { return }
-                primed = true
-                items = agents
-            }
-        }
-    }
-
-    private func move(_ index: Int, by offset: Int) {
-        let target = index + offset
-        guard items.indices.contains(index), items.indices.contains(target) else { return }
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            items.swapAt(index, target)
-        }
-        MagpieHaptics.light()
-    }
-
-    private func save() {
-        working = true
-        errorMessage = nil
-        Task {
-            let ok = await onSave(items.map(\.id))
-            working = false
-            if ok { dismiss() } else { errorMessage = String(localized: "保存失败，请稍后再试。") }
-        }
-    }
-}
-
 // MARK: - 原版风格 Agent 卡片
 private struct AgentCard: View {
     let agent: AgentDTO
@@ -793,6 +772,7 @@ private struct AgentCard: View {
     var onCopyCommand: () -> Void
     var onRestart: () -> Void
     var onDisconnectOffline: () -> Void
+    var onAddClaudeFolder: (() -> Void)? = nil
 
     private var primaryModel: String {
         agent.fields.first { $0.key == "model" }?.value ?? ""
@@ -939,6 +919,11 @@ private struct AgentCard: View {
             if agent.drift?.field != nil {
                 Button(action: onReapply) {
                     Label(String(localized: "重新应用设置"), systemImage: "arrow.counterclockwise")
+                }
+            }
+            if let onAddClaudeFolder {
+                Button(action: onAddClaudeFolder) {
+                    Label(String(localized: "添加另一个 Claude Code…"), systemImage: "folder.badge.plus")
                 }
             }
             Button(action: onRestart) {

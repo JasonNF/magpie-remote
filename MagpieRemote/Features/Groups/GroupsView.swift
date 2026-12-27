@@ -8,13 +8,47 @@ struct GroupsView: View {
     @State private var viewModel = GroupsViewModel()
     @State private var searchText = ""
     @State private var filterTab = FilterTab.all
-    @State private var showingCreate = false
-    @State private var editingGroup: GroupDTO?
-    @State private var deletingGroup: GroupDTO?
-    @State private var sharingGroup: GroupDTO?
+    @State private var activeSheet: ActiveSheet?
+    @State private var deletingGroupID: String?
     @State private var showingSkipSheet = false
-    @State private var showingImportSheet = false
+    @State private var switchedOffExpanded = false
     @Namespace private var zoomNamespace
+
+    private enum ActiveSheet: Identifiable {
+        case create
+        case smartCreate
+        case importGroup
+        case arrange
+        case edit(String)
+        case smartEdit(String)
+        case replay(String)
+        case history(String)
+        case reorder(String)
+        case share(String)
+
+        var id: String {
+            switch self {
+            case .create: return "create"
+            case .smartCreate: return "smartCreate"
+            case .importGroup: return "import"
+            case .arrange: return "arrange"
+            case .edit(let id): return "edit:\(id)"
+            case .smartEdit(let id): return "smartEdit:\(id)"
+            case .replay(let id): return "replay:\(id)"
+            case .history(let id): return "history:\(id)"
+            case .reorder(let id): return "reorder:\(id)"
+            case .share(let id): return "share:\(id)"
+            }
+        }
+    }
+
+    private var visibleGroupsForArrange: [GroupDTO] {
+        viewModel.groups.filter { $0.hidden != true }
+    }
+
+    private var deletingGroup: GroupDTO? {
+        deletingGroupID.flatMap { viewModel.group(id: $0) }
+    }
 
     enum FilterTab: String, CaseIterable, Identifiable {
         case all
@@ -47,10 +81,26 @@ struct GroupsView: View {
         }
     }
 
+    private var splitGroups: (activeCustom: [GroupDTO], offCustom: [GroupDTO], auto: [GroupDTO]) {
+        let activeCustom = filteredGroups.filter { !$0.isAuto && $0.disabled != true }
+        let offCustom = filteredGroups.filter { !$0.isAuto && $0.disabled == true }
+        let auto = filteredGroups.filter { $0.isAuto }
+        return (activeCustom, offCustom, auto)
+    }
+
+    private var shouldShowOffExpanded: Bool {
+        let split = splitGroups
+        if !searchText.isEmpty { return true }
+        if split.activeCustom.isEmpty { return true }
+        return switchedOffExpanded
+    }
+
     var body: some View {
         MagpieNavigationContainer {
             ScrollView {
                 VStack(spacing: 16) {
+                    RoutingSavingsSummaryCard(viewModel: viewModel)
+
                     foundCard
 
                     if !viewModel.templates.isEmpty {
@@ -83,34 +133,47 @@ struct GroupsView: View {
                     if filteredGroups.isEmpty {
                         emptyState
                     } else {
+                        let split = splitGroups
                         MagpieGlassGroup(spacing: 12) {
                             LazyVStack(spacing: 12) {
-                                ForEach(filteredGroups) { group in
-                                    NavigationLink(value: group.ref) {
-                                        GroupCard(group: group)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .matchedTransitionSource(id: group.ref, in: zoomNamespace)
-                                    .contextMenu {
+                                ForEach(split.activeCustom) { group in
+                                    groupCardRow(group)
+                                }
+
+                                if !split.offCustom.isEmpty {
+                                    if !split.activeCustom.isEmpty && searchText.isEmpty {
                                         Button {
-                                            editingGroup = group
+                                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                                switchedOffExpanded.toggle()
+                                            }
                                         } label: {
-                                            Label(
-                                                group.isAuto ? String(localized: "复制为自定义组…") : String(localized: "编辑…"),
-                                                systemImage: "pencil"
-                                            )
+                                            HStack(spacing: 6) {
+                                                Image(systemName: shouldShowOffExpanded ? "chevron.down" : "chevron.right")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                Text(String(localized: "已停用"))
+                                                    .font(.subheadline.weight(.semibold))
+                                                Text("\(split.offCustom.count)")
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(MagpieTheme.textMuted)
+                                                Spacer()
+                                            }
+                                            .foregroundStyle(MagpieTheme.textSecondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 4)
+                                            .contentShape(Rectangle())
                                         }
-                                        Button {
-                                            share(group)
-                                        } label: {
-                                            Label(String(localized: "复制分享文本"), systemImage: "square.and.arrow.up")
-                                        }
-                                        Button(role: .destructive) {
-                                            deletingGroup = group
-                                        } label: {
-                                            Label(String(localized: "删除组"), systemImage: "trash")
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    if shouldShowOffExpanded {
+                                        ForEach(split.offCustom) { group in
+                                            groupCardRow(group)
                                         }
                                     }
+                                }
+
+                                ForEach(split.auto) { group in
+                                    groupCardRow(group)
                                 }
                             }
                         }
@@ -124,7 +187,7 @@ struct GroupsView: View {
                 .magpieReadableContent()
             }
             .magpiePageBackground()
-            .searchable(text: $searchText, prompt: String(localized: "搜索路由组名称或标识…"))
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索路由组名称或标识…"))
             .navigationTitle(String(localized: "路由组"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationDestination(for: String.self) { ref in
@@ -151,7 +214,19 @@ struct GroupsView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
                         Button {
-                            showingImportSheet = true
+                            activeSheet = .smartCreate
+                        } label: {
+                            Label(String(localized: "AI 智能创建路由组…"), systemImage: "wand.and.stars")
+                        }
+                        if visibleGroupsForArrange.count >= 2 {
+                            Button {
+                                activeSheet = .arrange
+                            } label: {
+                                Label(String(localized: "调整路由组顺序…"), systemImage: "arrow.up.arrow.down")
+                            }
+                        }
+                        Button {
+                            activeSheet = .importGroup
                         } label: {
                             Label(String(localized: "导入路由组…"), systemImage: "square.and.arrow.down")
                         }
@@ -161,7 +236,7 @@ struct GroupsView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        showingCreate = true
+                        activeSheet = .create
                     } label: {
                         Image(systemName: "plus")
                             .font(.body.weight(.semibold))
@@ -169,38 +244,25 @@ struct GroupsView: View {
                     .accessibilityLabel(String(localized: "新建路由组"))
                 }
             }
-            .sheet(isPresented: $showingCreate) {
-                GroupEditView(editing: nil)
-                    .environment(viewModel)
-            }
-            .sheet(isPresented: $showingImportSheet) {
-                GroupImportSheet()
-                    .environment(viewModel)
-            }
-            .sheet(item: $editingGroup) { group in
-                GroupEditView(editing: group)
-                    .environment(viewModel)
-            }
-            .sheet(item: $sharingGroup) { group in
-                GroupShareSheet(group: group)
-                    .environment(viewModel)
+            .sheet(item: $activeSheet) { sheet in
+                activeSheetContent(sheet)
             }
             .alert(
                 String(localized: "删除路由组「\(deletingGroup?.name ?? "")」？"),
                 isPresented: Binding(
-                    get: { deletingGroup != nil },
-                    set: { if !$0 { deletingGroup = nil } }
+                    get: { deletingGroupID != nil },
+                    set: { if !$0 { deletingGroupID = nil } }
                 )
             ) {
                 Button(String(localized: "删除"), role: .destructive) {
-                    if let group = deletingGroup, let client = app.client {
-                        Task { _ = await viewModel.delete(client: client, id: group.id) }
+                    if let groupID = deletingGroupID, let client = app.client {
+                        Task { _ = await viewModel.delete(client: client, id: groupID) }
                     }
-                    deletingGroup = nil
+                    deletingGroupID = nil
                 }
-                Button(String(localized: "取消"), role: .cancel) { deletingGroup = nil }
+                Button(String(localized: "取消"), role: .cancel) { deletingGroupID = nil }
             } message: {
-                Text(String(localized: "删除后，使用 group/\(deletingGroup?.id ?? "") 的 Agent 需要改选其它模型。"))
+                Text(String(localized: "删除后，使用 group/\(deletingGroupID ?? "") 的 Agent 需要改选其它模型。"))
             }
         }
         .environment(viewModel)
@@ -253,14 +315,162 @@ struct GroupsView: View {
         .sheet(isPresented: $showingSkipSheet) {
             GroupSkipSheet(
                 items: viewModel.skippable,
-                current: viewModel.skip ?? []
+                current: viewModel.skip
             )
             .environment(viewModel)
         }
     }
 
     private func share(_ group: GroupDTO) {
-        sharingGroup = group
+        activeSheet = .share(group.id)
+    }
+
+    @ViewBuilder
+    private func activeSheetContent(_ sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .create:
+            GroupEditView(editing: nil)
+                .environment(viewModel)
+        case .smartCreate:
+            GroupSmartDraftSheet(editing: nil, viewModel: viewModel)
+        case .smartEdit(let id):
+            if let group = viewModel.group(id: id) {
+                GroupSmartDraftSheet(editing: group, viewModel: viewModel)
+            }
+        case .replay(let id):
+            if let group = viewModel.group(id: id) {
+                GroupReplaySheet(group: group, viewModel: viewModel)
+            }
+        case .history(let id):
+            if let group = viewModel.group(id: id) {
+                GroupHistorySheet(group: group, viewModel: viewModel)
+            }
+        case .importGroup:
+            GroupImportSheet()
+                .environment(viewModel)
+        case .arrange:
+            MagpieOrderSheet(
+                title: String(localized: "路由组顺序"),
+                footerText: String(localized: "按住右侧手柄拖动调整路由组顺序，Agent 模型列表与网关目录会按此顺序展示。"),
+                items: visibleGroupsForArrange.map { group in
+                    var badges: [MagpieOrderItem.Badge] = []
+                    if group.isAuto {
+                        badges.append(.init(text: "AUTO", tone: .accent))
+                    }
+                    if group.disabled == true {
+                        badges.append(.init(text: String(localized: "已停用"), tone: .amber))
+                    }
+                    return MagpieOrderItem(
+                        id: group.id,
+                        title: group.name,
+                        subtitle: group.ref,
+                        systemIcon: group.isAuto ? "wand.and.stars" : "square.stack.3d.up",
+                        systemIconTone: group.isAuto ? .accent : .muted,
+                        badges: badges,
+                        isDimmed: group.disabled == true
+                    )
+                }
+            ) { order in
+                guard let client = app.client else { return String(localized: "未连接到服务器") }
+                let ok = await viewModel.arrange(client: client, order: order)
+                return ok ? nil : (viewModel.errorMessage ?? String(localized: "保存顺序失败"))
+            }
+        case .edit(let id):
+            if let group = viewModel.group(id: id) {
+                GroupEditView(editing: group)
+                    .environment(viewModel)
+            }
+        case .reorder(let id):
+            if let group = viewModel.group(id: id) {
+                GroupMemberOrderSheet(
+                    groupName: group.name,
+                    initialMembers: group.orderedMembers,
+                    memberInfo: group.memberInfo ?? [],
+                    modelCatalog: viewModel.models,
+                    matchedIDs: Set(group.matched ?? []),
+                    offIDs: Set(group.off ?? []),
+                    weights: group.weights ?? [:],
+                    isAutoOrigin: group.auto == true,
+                    mode: .persist { newOrder in
+                        guard let client = app.client else {
+                            return String(localized: "未连接到服务器")
+                        }
+                        let ok = await viewModel.reorderMembers(client: client, group: group, members: newOrder)
+                        return ok ? nil : (viewModel.errorMessage ?? String(localized: "保存顺序失败"))
+                    }
+                )
+            }
+        case .share(let id):
+            if let group = viewModel.group(id: id) {
+                GroupShareSheet(group: group)
+                    .environment(viewModel)
+            }
+        }
+    }
+
+    // MARK: - 路由组卡片行
+    private func groupCardRow(_ group: GroupDTO) -> some View {
+        NavigationLink(value: group.ref) {
+            GroupCard(
+                group: group,
+                tokenSeries: app.state?.settings?.noGroupTokens == true
+                    ? nil
+                    : viewModel.groupTokens?.groups[group.id]
+            )
+        }
+        .buttonStyle(.plain)
+        .matchedTransitionSource(id: group.ref, in: zoomNamespace)
+        .contextMenu {
+            Button {
+                activeSheet = .edit(group.id)
+            } label: {
+                Label(String(localized: "编辑…"), systemImage: "pencil")
+            }
+            Button {
+                activeSheet = .smartEdit(group.id)
+            } label: {
+                Label(String(localized: "AI 智能编辑…"), systemImage: "wand.and.stars")
+            }
+            Button {
+                activeSheet = .replay(group.id)
+            } label: {
+                Label(String(localized: "在近期请求上试跑…"), systemImage: "play.circle")
+            }
+            Button {
+                activeSheet = .history(group.id)
+            } label: {
+                Label(String(localized: "版本历史…"), systemImage: "clock.arrow.circlepath")
+            }
+            if group.memberCount >= 2 {
+                Button {
+                    activeSheet = .reorder(group.id)
+                } label: {
+                    Label(String(localized: "调整模型来源顺序…"), systemImage: "arrow.up.arrow.down")
+                }
+            }
+            Button {
+                share(group)
+            } label: {
+                Label(String(localized: "复制分享文本"), systemImage: "square.and.arrow.up")
+            }
+            if app.state?.settings?.noGroupTokens != true {
+                Button {
+                    guard let client = app.client else { return }
+                    Task {
+                        if let updated = await viewModel.setGroupTokens(client: client, on: false) {
+                            app.syncSettings(updated)
+                        }
+                    }
+                } label: {
+                    Label(String(localized: "隐藏分组 Tokens 行"), systemImage: "eye.slash")
+                }
+            }
+            Button(role: .destructive) {
+                deletingGroupID = group.id
+            } label: {
+                Label(String(localized: "删除组"), systemImage: "trash")
+            }
+        }
     }
 
     // MARK: - 多 Key / 多账号池
@@ -431,7 +641,7 @@ struct GroupsView: View {
                 .multilineTextAlignment(.center)
 
             Button {
-                showingCreate = true
+                activeSheet = .create
             } label: {
                 Label(String(localized: "新建路由组"), systemImage: "plus")
                     .font(.subheadline.weight(.semibold))
@@ -649,9 +859,27 @@ private struct GroupImportSheet: View {
                     Section {
                         Text(preview.plan.name)
                             .font(.subheadline.weight(.semibold))
+                        if preview.manage == true {
+                            Label(String(localized: "检测到管理令牌：导入后可在这台电脑继续维护该分享组"), systemImage: "key.fill")
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.accent)
+                        }
                         if let note = preview.plan.note, !note.isEmpty {
                             Text(note)
                                 .font(.caption)
+                                .foregroundStyle(MagpieTheme.textSecondary)
+                        }
+                        if let ofCount = preview.plan.of, ofCount > 0 {
+                            let served = preview.plan.serves ?? 0
+                            Text(String(localized: "本机可用 \(served) / \(ofCount) 个模型"))
+                                .font(.caption2)
+                                .foregroundStyle(served == ofCount ? MagpieTheme.green : MagpieTheme.amber)
+                        }
+                        if let was = preview.plan.was, let to = preview.plan.to {
+                            let oldCount = was.members?.count ?? 0
+                            let newCount = to.members?.count ?? 0
+                            Text(String(localized: "覆盖更新：\(was.name)（\(oldCount) 个成员）→ \(to.name)（\(newCount) 个成员）"))
+                                .font(.caption2)
                                 .foregroundStyle(MagpieTheme.textSecondary)
                         }
                         if preview.plan.empty == true {
@@ -684,6 +912,23 @@ private struct GroupImportSheet: View {
                                     .foregroundStyle((member.here?.isEmpty == false) ? MagpieTheme.green : MagpieTheme.textMuted)
                                 }
                             }
+                        }
+                        if let models = preview.plan.models, !models.isEmpty {
+                            ForEach(models) { model in
+                                HStack {
+                                    Text(model.shared)
+                                        .font(.system(size: 11, design: .monospaced))
+                                    Spacer()
+                                    Text(model.served == true ? String(localized: "可用") : String(localized: "本机缺失"))
+                                        .font(.caption2)
+                                        .foregroundStyle(model.served == true ? MagpieTheme.green : MagpieTheme.textMuted)
+                                }
+                            }
+                        }
+                        if let unnamed = preview.plan.unnamed, unnamed > 0 {
+                            Text(String(localized: "另有 \(unnamed) 个模型未列出名称"))
+                                .font(.caption2)
+                                .foregroundStyle(MagpieTheme.textMuted)
                         }
                     } header: {
                         Text(String(localized: "成员映射预览"))
@@ -754,13 +999,23 @@ private struct GroupImportSheet: View {
         errorMessage = nil
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
-            let ok = await viewModel.importGroup(
-                client: client,
-                text: preview?.text ?? value,
-                source: preview?.source?.id,
-                use: useMap.isEmpty ? nil : useMap,
-                replaceExisting: replaceExisting
-            )
+            let ok: Bool
+            if preview?.manage == true {
+                ok = await viewModel.manageSharedGroup(
+                    client: client,
+                    text: value,
+                    into: preview?.into,
+                    use: useMap.isEmpty ? nil : useMap
+                )
+            } else {
+                ok = await viewModel.importGroup(
+                    client: client,
+                    text: preview?.text ?? value,
+                    source: preview?.source?.id,
+                    use: useMap.isEmpty ? nil : useMap,
+                    replaceExisting: replaceExisting
+                )
+            }
             working = false
             if ok {
                 dismiss()
@@ -783,6 +1038,8 @@ private struct GroupShareSheet: View {
     @State private var shareAuthor = ""
     @State private var sharePublic = true
     @State private var isPublishing = false
+    @State private var shareToken: String?
+    @State private var shareStatus: GroupShareStatusDTO?
     @State private var errorMessage: String?
 
     private var existingLink: GroupShareMineDTO? {
@@ -814,6 +1071,21 @@ private struct GroupShareSheet: View {
                                 }
                                 .buttonStyle(MagpiePrimaryButtonStyle(tint: MagpieTheme.accent))
 
+                                Button {
+                                    guard let client = app.client else { return }
+                                    Task {
+                                        if let token = await viewModel.fetchShareToken(client: client, id: group.id) {
+                                            shareToken = token
+                                            UIPasteboard.general.string = token
+                                            MagpieHaptics.success()
+                                        }
+                                    }
+                                } label: {
+                                    Label(String(localized: "复制管理令牌"), systemImage: "key")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+
                                 Button(role: .destructive) {
                                     guard let client = app.client else { return }
                                     isPublishing = true
@@ -827,6 +1099,35 @@ private struct GroupShareSheet: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .disabled(isPublishing)
+                            }
+
+                            Toggle(String(localized: "自动接收其他电脑的更新"), isOn: Binding(
+                                get: { link.auto == true },
+                                set: { on in
+                                    guard let client = app.client else { return }
+                                    Task { _ = await viewModel.setShareAuto(client: client, id: group.id, on: on) }
+                                }
+                            ))
+                            .font(.caption)
+                            .tint(MagpieTheme.green)
+
+                            if let newer = shareStatus?.newer, newer > (link.version ?? 0) {
+                                HStack(spacing: 8) {
+                                    Text(String(localized: "检测到其他电脑发布了新版本 v\(newer)"))
+                                        .font(.caption2)
+                                        .foregroundStyle(MagpieTheme.amber)
+                                    Spacer()
+                                    Button(String(localized: "用本机覆盖")) {
+                                        publish(over: newer)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            if shareToken != nil {
+                                Text(String(localized: "管理令牌已复制到剪贴板，请妥善保管。"))
+                                    .font(.caption2)
+                                    .foregroundStyle(MagpieTheme.green)
                             }
                         } else {
                             TextField(String(localized: "标题"), text: $shareTitle)
@@ -905,8 +1206,20 @@ private struct GroupShareSheet: View {
                 }
             }
             .task {
-                if shareTitle.isEmpty { shareTitle = group.name }
-                guard text == nil, let client = app.client else { return }
+                if shareTitle.isEmpty {
+                    let meta = existingLink?.opens ?? existingLink.flatMap {
+                        GroupShareMetaDTO(title: $0.title ?? group.name, description: $0.description, author: $0.author, isPublic: $0.isPublic ?? true)
+                    }
+                    shareTitle = meta?.title ?? group.name
+                    shareDesc = meta?.description ?? group.note ?? ""
+                    shareAuthor = meta?.author ?? ""
+                    sharePublic = meta?.isPublic ?? true
+                }
+                guard let client = app.client else { return }
+                if existingLink != nil {
+                    shareStatus = await viewModel.checkShareStatus(client: client, id: group.id)
+                }
+                guard text == nil else { return }
                 if let shared = await viewModel.share(client: client, id: group.id) {
                     text = shared
                 } else {
@@ -916,7 +1229,7 @@ private struct GroupShareSheet: View {
         }
     }
 
-    private func publish() {
+    private func publish(over: Int? = nil) {
         guard let client = app.client else { return }
         isPublishing = true
         errorMessage = nil
@@ -927,7 +1240,7 @@ private struct GroupShareSheet: View {
             isPublic: sharePublic
         )
         Task {
-            if let published = await viewModel.publishGroup(client: client, id: group.id, meta: meta) {
+            if let published = await viewModel.publishGroup(client: client, id: group.id, meta: meta, over: over) {
                 UIPasteboard.general.string = published.url
             } else {
                 errorMessage = viewModel.errorMessage ?? String(localized: "发布失败")
@@ -940,6 +1253,7 @@ private struct GroupShareSheet: View {
 // MARK: - 原版风格 Group 卡片
 private struct GroupCard: View {
     let group: GroupDTO
+    var tokenSeries: [Int64]? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1021,6 +1335,13 @@ private struct GroupCard: View {
                     Image(systemName: "square.stack.3d.up")
                         .font(.system(size: 9))
                         .foregroundStyle(MagpieTheme.textMuted)
+                }
+            }
+
+            if let tokenSeries, tokenSeries.contains(where: { $0 > 0 }) {
+                HStack {
+                    Spacer()
+                    GroupMiniTokenChart(series: tokenSeries)
                 }
             }
         }

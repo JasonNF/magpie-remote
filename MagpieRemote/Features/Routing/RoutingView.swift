@@ -76,7 +76,7 @@ struct RoutingView: View {
             .magpiePageBackground()
             .navigationTitle(String(localized: "路由"))
             .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $searchText, prompt: String(localized: "搜索模型、提供方、Agent 或会话…"))
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索模型、提供方、Agent 或会话…"))
             .toolbar {
                 // 1. 账号脱敏遮蔽开关 (Web 1:1 Hide accounts)
                 ToolbarItem(placement: .topBarLeading) {
@@ -402,7 +402,11 @@ struct RoutingView: View {
                         Image(systemName: "arrow.triangle.swap")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(MagpieTheme.amber)
-                        Text(String(localized: "改派转移至: \(MagpiePrivacyMask.maskCompositeSubline(moved.to ?? "备用渠道", isMasked: maskAccounts))"))
+                        let target = MagpiePrivacyMask.maskCompositeSubline(
+                            moved.to ?? String(localized: "备用渠道"),
+                            isMasked: maskAccounts
+                        )
+                        Text(String(localized: "改派转移至: \(target)"))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(MagpieTheme.amber)
                         if let why = moved.why, !why.isEmpty {
@@ -772,7 +776,13 @@ struct RoutingRouteDetailSheet: View {
     let route: GatewayRouteDTO
     var isMasked: Bool = false
     var currency: MagpieCurrency = .usd
+    @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @State private var helperVM = RoutingViewModel()
+    @State private var archivePreview: ArchivePreviewDTO?
+    @State private var replyPreview: PromptReplyDTO?
+    @State private var isLoadingContent = false
+    @State private var contentError: String?
 
     var body: some View {
         NavigationStack {
@@ -788,12 +798,32 @@ struct RoutingRouteDetailSheet: View {
                     if let order = route.order, !order.isEmpty {
                         candidateOrderSection(order)
                     }
+                    if route.persistent == true {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.shield.fill")
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.purple)
+                            Text(String(localized: "已请求 Codex Persistent 模式（Responses）"))
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .magpieCard(padding: 12)
+                    }
 
                     // 缓存与 Token 统计
                     tokenUsageSection
 
+                    // 请求上下文分布（含「上游添加」独立分区）
+                    if let parts = route.prompt?.parts?.filter({ $0.tokens > 0 }), !parts.isEmpty {
+                        promptBreakdownSection(parts, total: route.prompt?.tokens)
+                    }
+
                     // 元数据与调用上下文
                     metaInfoSection
+
+                    // 归档报文与回复内容按需查看
+                    archiveAndReplySection
 
                     // 错误信息（若有）
                     if let error = route.error, !error.isEmpty {
@@ -813,6 +843,202 @@ struct RoutingRouteDetailSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func promptBreakdownSection(_ parts: [GatewayPromptPartDTO], total: Int?) -> some View {
+        let sum = max(total ?? parts.reduce(0) { $0 + $1.tokens }, 1)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(String(localized: "请求上下文构成"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(MagpieTheme.textPrimary)
+                Spacer()
+                Text(UsageDTO.formatTokens(sum))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(MagpieTheme.textSecondary)
+            }
+
+            GeometryReader { geo in
+                HStack(spacing: 1.5) {
+                    ForEach(parts) { part in
+                        let w = max(3, geo.size.width * CGFloat(part.tokens) / CGFloat(sum))
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(promptPartColor(part.kind))
+                            .frame(width: w)
+                    }
+                }
+            }
+            .frame(height: 8)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
+                ForEach(parts) { part in
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(promptPartColor(part.kind))
+                            .frame(width: 7, height: 7)
+                        Text(part.localizedTitle)
+                            .font(.caption2)
+                            .foregroundStyle(part.isUpstream ? MagpieTheme.textMuted : MagpieTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Text(UsageDTO.formatTokens(part.tokens))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(MagpieTheme.textMuted)
+                    }
+                }
+            }
+        }
+        .magpieCard()
+    }
+
+    private func promptPartColor(_ kind: String) -> Color {
+        switch kind {
+        case "system": return MagpieTheme.accent
+        case "tools": return MagpieTheme.purple
+        case "skills": return MagpieTheme.cyan
+        case "history", "conversation": return MagpieTheme.green
+        case "upstream": return MagpieTheme.textMuted.opacity(0.65)
+        default: return MagpieTheme.amber
+        }
+    }
+
+    @ViewBuilder
+    private var archiveAndReplySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(String(localized: "归档报文与回复"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(MagpieTheme.textPrimary)
+                Spacer()
+                if isLoadingContent {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    loadReply()
+                } label: {
+                    Label(String(localized: "查看回复"), systemImage: "text.bubble")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isLoadingContent)
+
+                if let archiveRef = route.archive, !archiveRef.isEmpty {
+                    Button {
+                        loadArchive(archiveRef)
+                    } label: {
+                        Label(String(localized: "查看归档报文"), systemImage: "archivebox")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isLoadingContent)
+                }
+            }
+
+            if let contentError {
+                Text(contentError)
+                    .font(.caption2)
+                    .foregroundStyle(MagpieTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let reply = replyPreview, let pieces = reply.pieces, !pieces.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(String(localized: "回复片段（来源：\(reply.from ?? "memory")）"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MagpieTheme.textMuted)
+                    ForEach(pieces) { piece in
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let label = piece.name ?? piece.kind, !label.isEmpty {
+                                Text(label)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(MagpieTheme.accent)
+                            }
+                            if let text = piece.text, !text.isEmpty {
+                                Text(text)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(MagpieTheme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(20)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MagpieTheme.cardSecondary, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+
+            if let archive = archivePreview {
+                VStack(alignment: .leading, spacing: 6) {
+                    if archive.large == true {
+                        Text(String(localized: "归档文件过大（\(archive.bytes ?? 0) 字节），请前往桌面端下载完整 JSON。"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.amber)
+                    } else {
+                        if let reqBody = archive.request?.body, !reqBody.isEmpty {
+                            Text(String(localized: "请求正文预览"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(MagpieTheme.textMuted)
+                            Text(String(reqBody.prefix(2000)))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.textSecondary)
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(MagpieTheme.cardSecondary, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        if let resBody = archive.response?.body, !resBody.isEmpty {
+                            Text(String(localized: "响应正文预览"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(MagpieTheme.textMuted)
+                            Text(String(resBody.prefix(2000)))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.textSecondary)
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(MagpieTheme.cardSecondary, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+        }
+        .magpieCard()
+    }
+
+    private func loadReply() {
+        guard let client = app.client else { return }
+        isLoadingContent = true
+        contentError = nil
+        let day = route.time.map { String($0.prefix(10)) }
+        Task {
+            do {
+                replyPreview = try await helperVM.fetchReply(client: client, routeID: route.id, day: day)
+            } catch {
+                contentError = APIError.message(for: error)
+            }
+            isLoadingContent = false
+        }
+    }
+
+    private func loadArchive(_ archiveRef: String) {
+        guard let client = app.client else { return }
+        isLoadingContent = true
+        contentError = nil
+        Task {
+            do {
+                archivePreview = try await helperVM.fetchArchive(client: client, archiveRef: archiveRef)
+            } catch {
+                contentError = APIError.message(for: error)
+            }
+            isLoadingContent = false
         }
     }
 
@@ -986,12 +1212,45 @@ struct RoutingRouteDetailSheet: View {
                                         .padding(.vertical, 1.5)
                                         .background(Capsule().fill(MagpieTheme.cardSecondary))
                                 }
+                                if let full = cand.sessionsFull, full > 0 {
+                                    Text(String(localized: "并发已满(\(full))"))
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(MagpieTheme.amber)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(MagpieTheme.amberSoft))
+                                }
+                            }
+                            if let full = cand.sessionsFull, full > 0,
+                               let free = cand.sessionsFree, !free.isEmpty {
+                                Text(String(localized: "预计释放：\(free)"))
+                                    .font(.caption2)
+                                    .foregroundStyle(MagpieTheme.textMuted)
                             }
 
                             if let why = cand.why, !why.isEmpty {
                                 Text(why)
                                     .font(.caption2)
                                     .foregroundStyle(MagpieTheme.textMuted)
+                            }
+
+                            if let restReason = cand.restReason {
+                                HStack(spacing: 6) {
+                                    MagpieStatusChip(text: restReason, color: MagpieTheme.amber, icon: "pause.circle")
+                                    if let restKey = cand.restKey, let client = app.client {
+                                        Button {
+                                            Task {
+                                                _ = await helperVM.unrest(client: client, key: restKey)
+                                            }
+                                        } label: {
+                                            Text(String(localized: "立即重试"))
+                                                .font(.caption2.weight(.semibold))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                                .padding(.top, 2)
                             }
                         }
 

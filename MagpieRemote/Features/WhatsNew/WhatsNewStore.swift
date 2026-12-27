@@ -145,7 +145,11 @@ final class WhatsNewStore {
     // MARK: - 环境与版本读取
 
     nonisolated static func bundleShortVersion() -> String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
+        guard let build = info?["CFBundleVersion"] as? String else { return version }
+        let full = "\(version) (\(build))"
+        return WhatsNewCatalog.allReleases().contains { $0.version == full } ? full : version
     }
 
     nonisolated static func environmentForcePreview() -> Bool {

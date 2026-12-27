@@ -97,7 +97,7 @@ struct SessionsView: View {
                 .magpieReadableContent()
             }
             .magpiePageBackground()
-            .searchable(text: $searchText, prompt: String(localized: "搜索会话标题、对话内容或 Agent…"))
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索会话标题、对话内容或 Agent…"))
             .task(id: "\(searchText)|\(selectedAgent)") {
                 let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if q.isEmpty {

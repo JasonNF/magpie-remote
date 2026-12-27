@@ -137,16 +137,8 @@ enum MagpieDateFormat {
             let df = DateFormatter()
             df.locale = locale
             df.timeZone = calendar.timeZone
-            let lang = locale.language.languageCode?.identifier ?? "zh"
-            if lang.hasPrefix("zh") || lang.hasPrefix("ja") {
-                df.dateFormat = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-                    ? "M月d日 HH:mm"
-                    : "yyyy年M月d日 HH:mm"
-            } else {
-                df.dateFormat = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-                    ? "MMM d, HH:mm"
-                    : "MMM d, yyyy HH:mm"
-            }
+            let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+            df.setLocalizedDateFormatFromTemplate(sameYear ? "MMMdHHmm" : "yyyyMMMdHHmm")
             absoluteText = df.string(from: date)
         }
 
@@ -414,6 +406,7 @@ enum MagpieFieldFormat {
         case "subagent_effort": return String(localized: "子代理推理强度")
         case "auto_mode": return String(localized: "自动模式")
         case "advisor", "advisor_model": return String(localized: "顾问模型")
+        case "advisor_interval": return String(localized: "顾问审查间隔")
         case "login", "sign_in": return String(localized: "登录与计费方式")
         case "statusline", "status_line": return String(localized: "终端状态栏")
         case "permission_mode": return String(localized: "权限模式")

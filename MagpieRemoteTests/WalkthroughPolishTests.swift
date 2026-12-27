@@ -44,20 +44,20 @@ final class WalkthroughPolishTests: XCTestCase {
 
     func testQuotaWindowDeduplicatesRedundantPeriodBadgeAndLocalizesLabels() {
         let weekly = MagpieQuotaFormat.localizedWindow(name: "7 days", periodLabel: "7d")
-        XCTAssertEqual(weekly.title, "7 天额度")
+        XCTAssertEqual(weekly.title, String(localized: "7 天额度"))
         XCTAssertNil(weekly.badge, "7 days 与 7d 表达同一周期时应省略重复胶囊")
 
         let fiveHour = MagpieQuotaFormat.localizedWindow(name: "5 hours", periodLabel: "5h")
-        XCTAssertEqual(fiveHour.title, "5 小时额度")
+        XCTAssertEqual(fiveHour.title, String(localized: "5 小时额度"))
         XCTAssertNil(fiveHour.badge)
 
         let imageGen = MagpieQuotaFormat.localizedWindow(name: "Image generation", periodLabel: "7d")
-        XCTAssertEqual(imageGen.title, "图像生成")
+        XCTAssertEqual(imageGen.title, String(localized: "图像生成"))
         XCTAssertEqual(imageGen.badge, "7d", "非时长窗口名称应保留周期胶囊")
 
-        XCTAssertEqual(MagpieQuotaFormat.localizedLedgerSource("log"), "本地日志")
-        XCTAssertEqual(MagpieQuotaFormat.localizedLedgerSource("proxy"), "网关代理")
-        XCTAssertEqual(MagpieQuotaFormat.localizedContextTag("cache-friendly"), "高缓存复用")
+        XCTAssertEqual(MagpieQuotaFormat.localizedLedgerSource("log"), String(localized: "本地日志"))
+        XCTAssertEqual(MagpieQuotaFormat.localizedLedgerSource("proxy"), String(localized: "网关代理"))
+        XCTAssertEqual(MagpieQuotaFormat.localizedContextTag("cache-friendly"), String(localized: "高缓存复用"))
         XCTAssertEqual(MagpieQuotaFormat.displayAgentName("pi"), "Pi")
         XCTAssertEqual(MagpieQuotaFormat.displayAgentName("antigravity"), "Antigravity CLI")
     }
@@ -91,7 +91,7 @@ final class WalkthroughPolishTests: XCTestCase {
             FieldDTO.self,
             from: Data(#"{"key":"model","label":"model","value":""}"#.utf8)
         )
-        XCTAssertEqual(MagpieFieldFormat.displayTitle(for: rawModel), "默认模型")
+        XCTAssertEqual(MagpieFieldFormat.displayTitle(for: rawModel), String(localized: "默认模型"))
 
         let customModel = try JSONDecoder().decode(
             FieldDTO.self,
@@ -104,9 +104,9 @@ final class WalkthroughPolishTests: XCTestCase {
             from: Data(#"{"key":"ultracode","label":"ultracode","value":""}"#.utf8)
         )
         let title = MagpieFieldFormat.displayTitle(for: ultracode)
-        XCTAssertEqual(title, "Ultracode 模型")
+        XCTAssertEqual(title, String(localized: "Ultracode 模型"))
         XCTAssertFalse(MagpieFieldFormat.shouldShowKeySubtitle(title: "ultracode", key: "ultracode"))
-        XCTAssertTrue(MagpieFieldFormat.shouldShowKeySubtitle(title: "默认模型", key: "model"))
+        XCTAssertTrue(MagpieFieldFormat.shouldShowKeySubtitle(title: String(localized: "默认模型"), key: "model"))
     }
 
     func testTranscriptRichTextParsesFencedCodeBlocksCleanly() {

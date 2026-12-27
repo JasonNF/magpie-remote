@@ -14,14 +14,23 @@ struct GroupDetailView: View {
         viewModel ?? envViewModel ?? fallbackViewModel
     }
 
+    @State private var trackedGroupID: String?
     @State private var showingEdit = false
+    @State private var showingSmartEdit = false
+    @State private var showingReplay = false
+    @State private var showingHistory = false
+    @State private var showingProof = false
+    @State private var showingReorder = false
     @State private var showingShare = false
     @State private var showingDelete = false
     @State private var testingMembers: Set<String> = []
     @State private var memberTestResults: [String: ProviderTestResultDTO] = [:]
 
     private var group: GroupDTO? {
-        activeVM.group(ref: groupRef)
+        if let trackedGroupID, let matched = activeVM.group(id: trackedGroupID) {
+            return matched
+        }
+        return activeVM.group(ref: groupRef)
     }
 
     var body: some View {
@@ -74,10 +83,48 @@ struct GroupDetailView: View {
                     Button {
                         showingEdit = true
                     } label: {
-                        Label(
-                            (group?.isAuto == true) ? String(localized: "复制为自定义组…") : String(localized: "编辑组…"),
-                            systemImage: "pencil"
-                        )
+                        Label(String(localized: "编辑组…"), systemImage: "pencil")
+                    }
+                    Button {
+                        showingSmartEdit = true
+                    } label: {
+                        Label(String(localized: "AI 智能编辑…"), systemImage: "wand.and.stars")
+                    }
+                    Button {
+                        showingReplay = true
+                    } label: {
+                        Label(String(localized: "在近期请求上试跑…"), systemImage: "play.circle")
+                    }
+                    Button {
+                        showingHistory = true
+                    } label: {
+                        Label(String(localized: "版本历史…"), systemImage: "clock.arrow.circlepath")
+                    }
+                    Button {
+                        showingProof = true
+                    } label: {
+                        Label(String(localized: "节省明细分账…"), systemImage: "doc.text.magnifyingglass")
+                    }
+                    if (group?.memberCount ?? 0) >= 2 {
+                        Button {
+                            showingReorder = true
+                        } label: {
+                            Label(String(localized: "调整模型来源顺序…"), systemImage: "arrow.up.arrow.down")
+                        }
+                    }
+                    if let group {
+                        Button {
+                            guard let client = app.client else { return }
+                            Task {
+                                _ = await activeVM.copy(
+                                    client: client,
+                                    id: group.id,
+                                    name: String(localized: "\(group.name) 副本")
+                                )
+                            }
+                        } label: {
+                            Label(String(localized: "复制为新组"), systemImage: "doc.on.doc")
+                        }
                     }
                     Button {
                         showingShare = true
@@ -94,16 +141,77 @@ struct GroupDetailView: View {
                 }
             }
         }
+        .onAppear {
+            if trackedGroupID == nil {
+                trackedGroupID = activeVM.group(ref: groupRef)?.id
+            }
+        }
+        .onChange(of: group?.id) { _, newID in
+            if let newID {
+                trackedGroupID = newID
+            }
+        }
         .sheet(isPresented: $showingEdit) {
             if let group {
-                GroupEditView(editing: group)
-                    .environment(activeVM)
+                GroupEditView(editing: group) { savedID in
+                    trackedGroupID = savedID
+                }
+                .environment(activeVM)
+            }
+        }
+        .sheet(isPresented: $showingReorder) {
+            if let group {
+                GroupMemberOrderSheet(
+                    groupName: group.name,
+                    initialMembers: group.orderedMembers,
+                    memberInfo: group.memberInfo ?? [],
+                    modelCatalog: activeVM.models,
+                    matchedIDs: Set(group.matched ?? []),
+                    offIDs: Set(group.off ?? []),
+                    weights: group.weights ?? [:],
+                    isAutoOrigin: group.auto == true,
+                    mode: .persist { newOrder in
+                        guard let client = app.client else {
+                            return String(localized: "未连接到服务器")
+                        }
+                        let ok = await activeVM.reorderMembers(client: client, group: group, members: newOrder)
+                        if ok {
+                            trackedGroupID = group.id
+                            return nil
+                        }
+                        return activeVM.errorMessage ?? String(localized: "保存顺序失败")
+                    }
+                )
             }
         }
         .sheet(isPresented: $showingShare) {
             if let group {
                 GroupShareSheetInline(group: group)
                     .environment(activeVM)
+            }
+        }
+        .sheet(isPresented: $showingSmartEdit) {
+            if let group {
+                GroupSmartDraftSheet(editing: group, viewModel: activeVM)
+            }
+        }
+        .sheet(isPresented: $showingReplay) {
+            if let group {
+                GroupReplaySheet(group: group, viewModel: activeVM)
+            }
+        }
+        .sheet(isPresented: $showingHistory) {
+            if let group {
+                GroupHistorySheet(group: group, viewModel: activeVM)
+            }
+        }
+        .sheet(isPresented: $showingProof) {
+            if let group {
+                RoutingSavingsProofSheet(
+                    groupID: group.id,
+                    period: activeVM.savingsPeriod,
+                    viewModel: activeVM
+                )
             }
         }
         .alert(String(localized: "删除这个路由组？"), isPresented: $showingDelete) {
@@ -152,11 +260,24 @@ struct GroupDetailView: View {
                         if group.ready == true {
                             MagpieStatusChip(text: String(localized: "就绪"), color: MagpieTheme.green)
                         }
+                        if group.speed == "priority" {
+                            MagpieStatusChip(text: "Fast", color: MagpieTheme.cyan)
+                        } else if group.speed == "ultrafast" {
+                            MagpieStatusChip(text: "Ultrafast", color: MagpieTheme.purple)
+                        }
+                        if group.affinity == "strict" && group.noReroute == true {
+                            MagpieStatusChip(text: String(localized: "失联拒绝"), color: MagpieTheme.amber)
+                        }
                     }
 
-                    Text(group.ref)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(MagpieTheme.textMuted)
+                    HStack(spacing: 6) {
+                        Text(group.ref)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(MagpieTheme.textMuted)
+                        if let listed = group.listedAs, !listed.isEmpty, listed != group.id {
+                            MagpieStatusChip(text: String(localized: "ID: \(group.id)"), color: MagpieTheme.purple)
+                        }
+                    }
 
                     if let from = activeVM.fromLinks[group.id] {
                         Text(String(localized: "导入自：\(from.title ?? from.id) (v\(from.version))"))
@@ -271,6 +392,11 @@ struct GroupDetailView: View {
                         .font(.system(size: 9))
                     Text(String(localized: "对话保持：\(affinityLabel(affinity))"))
                         .font(.caption2)
+                    if affinity == "strict" && group.noReroute == true {
+                        Text(String(localized: "· 原账号失联时拒绝继续"))
+                            .font(.caption2)
+                            .foregroundStyle(MagpieTheme.amber)
+                    }
                 }
                 .foregroundStyle(MagpieTheme.textMuted)
             }
@@ -327,14 +453,40 @@ struct GroupDetailView: View {
 
     // MARK: - 成员
     private func membersSection(_ group: GroupDTO) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            MagpieSectionLabel(
-                title: String(localized: "成员与故障转移顺序"),
-                detail: "\(group.memberCount)"
-            )
+        let orderedIDs = group.orderedMembers
+        let infoByID = Dictionary(uniqueKeysWithValues: (group.memberInfo ?? []).map { ($0.id, $0) })
+        let matchedSet = Set(group.matched ?? [])
+        let resolvedMembers: [GroupMemberDTO] = orderedIDs.map { id in
+            if let info = infoByID[id] {
+                return info
+            }
+            let providerID = id.split(separator: "/").first.map(String.init)
+            return GroupMemberDTO(id: id, ready: true, provider: providerID, name: nil, icon: providerID, model: nil)
+        }
 
-            let info = group.memberInfo ?? []
-            if info.isEmpty {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                MagpieSectionLabel(
+                    title: String(localized: "成员与故障转移顺序"),
+                    detail: "\(resolvedMembers.count)"
+                )
+                Spacer(minLength: 4)
+                if resolvedMembers.count >= 2 {
+                    Button {
+                        showingReorder = true
+                    } label: {
+                        Label(String(localized: "调整顺序"), systemImage: "arrow.up.arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(MagpieTheme.accentSoft, in: Capsule())
+                            .foregroundStyle(MagpieTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if resolvedMembers.isEmpty {
                 Text(String(localized: "这个组还没有可用的成员。"))
                     .font(.caption)
                     .foregroundStyle(MagpieTheme.textMuted)
@@ -342,14 +494,16 @@ struct GroupDetailView: View {
                     .magpieCard()
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(info.enumerated()), id: \.element.id) { index, member in
+                    ForEach(Array(resolvedMembers.enumerated()), id: \.element.id) { index, member in
                         memberRow(
                             member,
                             index: index,
                             isPicked: group.picked == member.id,
-                            isOff: group.off?.contains(member.id) == true
+                            isOff: group.off?.contains(member.id) == true,
+                            isRuleOnly: group.ruleOnly?.contains(member.id) == true,
+                            isMatched: matchedSet.contains(member.id)
                         )
-                        if index < info.count - 1 {
+                        if index < resolvedMembers.count - 1 {
                             Divider().background(MagpieTheme.borderSubtle).padding(.leading, 58)
                         }
                     }
@@ -359,7 +513,7 @@ struct GroupDetailView: View {
         }
     }
 
-    private func memberRow(_ member: GroupMemberDTO, index: Int, isPicked: Bool, isOff: Bool) -> some View {
+    private func memberRow(_ member: GroupMemberDTO, index: Int, isPicked: Bool, isOff: Bool, isRuleOnly: Bool, isMatched: Bool) -> some View {
         HStack(spacing: 11) {
             Text("\(index + 1)")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
@@ -385,6 +539,12 @@ struct GroupDetailView: View {
 
                     if member.group == true {
                         MagpieStatusChip(text: String(localized: "嵌套组"), color: MagpieTheme.purple)
+                    }
+                    if isMatched {
+                        MagpieStatusChip(text: String(localized: "规则匹配"), color: MagpieTheme.purple)
+                    }
+                    if isRuleOnly {
+                        MagpieStatusChip(text: String(localized: "仅按规则"), color: MagpieTheme.purple)
                     }
                     if isOff {
                         MagpieStatusChip(text: String(localized: "已停用"), color: MagpieTheme.amber)
@@ -536,7 +696,7 @@ struct GroupDetailView: View {
                 showingEdit = true
             } label: {
                 Label(
-                    group.isAuto ? String(localized: "复制为自定义组") : String(localized: "编辑这个组"),
+                    String(localized: "编辑这个组"),
                     systemImage: "slider.horizontal.3"
                 )
                 .frame(maxWidth: .infinity)

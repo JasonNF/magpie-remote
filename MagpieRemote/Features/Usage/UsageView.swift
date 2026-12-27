@@ -14,8 +14,38 @@ struct UsageView: View {
     @State private var isCheckingIn = false
     @State private var overviewSort = "tokens"
     @State private var heatMetric = "calls"
-    @State private var selectedRequest: UsageLedgerRowDTO?
+    @State private var activeSheet: ActiveSheet?
     @State private var showingClearConfirm = false
+
+    private enum ActiveSheet: Identifiable {
+        case request(UsageLedgerRowDTO)
+        case quotaOrder
+        case quotaHistory
+        case mcpUsage
+        case quickPrice(String)
+        case deletedProviders
+        case recap
+
+        var id: String {
+            switch self {
+            case .request(let row): return "req:\(row.id)"
+            case .quotaOrder: return "quotaOrder"
+            case .quotaHistory: return "quotaHistory"
+            case .mcpUsage: return "mcpUsage"
+            case .quickPrice(let model): return "quickPrice:\(model)"
+            case .deletedProviders: return "deletedProviders"
+            case .recap: return "recap"
+            }
+        }
+    }
+
+    private var displayedQuotas: [QuotaItemDTO] {
+        UsageViewModel.orderedQuotas(viewModel.quotas, by: app.state?.settings?.usageOrder)
+    }
+
+    private var quotaProviders: [(provider: String, sample: QuotaItemDTO, count: Int)] {
+        UsageViewModel.uniqueQuotaProviders(displayedQuotas)
+    }
     @State private var exportPath: String?
     @State private var actionError: String?
     @State private var pendingCardAction: (quota: QuotaItemDTO, action: QuotaItemDTO.QuotaActionDTO)?
@@ -27,6 +57,15 @@ struct UsageView: View {
     @State private var isAccountsExpanded = true
     @State private var isKeysExpanded = true
     @State private var isHeatmapExpanded = true
+    @State private var collapsedQuotaKeys: Set<String> = []
+
+    private func quotaKey(_ quota: QuotaItemDTO) -> String {
+        "\(quota.provider)|\(quota.user ?? "")|\(quota.name)"
+    }
+
+    private var allQuotasCollapsed: Bool {
+        !displayedQuotas.isEmpty && displayedQuotas.allSatisfy { collapsedQuotaKeys.contains(quotaKey($0)) }
+    }
 
     private let periods: [(String, String)] = [
         ("today", String(localized: "今天")),
@@ -100,6 +139,46 @@ struct UsageView: View {
                             Label(String(localized: "刷新"), systemImage: "arrow.clockwise")
                         }
 
+                        if quotaProviders.count >= 2 {
+                            Button {
+                                activeSheet = .quotaOrder
+                            } label: {
+                                Label(String(localized: "调整额度卡片顺序…"), systemImage: "arrow.up.arrow.down")
+                            }
+                        }
+
+                        Button {
+                            activeSheet = .quotaHistory
+                        } label: {
+                            Label(String(localized: "配额走势与每日签到…"), systemImage: "chart.xyaxis.line")
+                        }
+
+                        Button {
+                            activeSheet = .mcpUsage
+                        } label: {
+                            Label(String(localized: "MCP 工具调用统计…"), systemImage: "wrench.and.screwdriver")
+                        }
+
+                        Button {
+                            activeSheet = .quickPrice("")
+                        } label: {
+                            Label(String(localized: "未定价模型快速定价…"), systemImage: "dollarsign.circle")
+                        }
+
+                        Button {
+                            activeSheet = .recap
+                        } label: {
+                            Label(String(localized: "年度回顾…"), systemImage: "calendar.badge.clock")
+                        }
+
+                        Button {
+                            activeSheet = .deletedProviders
+                        } label: {
+                            Label(String(localized: "已删除提供方用量归并…"), systemImage: "arrow.triangle.merge")
+                        }
+
+                        Divider()
+
                         Button {
                             exportLedger()
                         } label: {
@@ -110,6 +189,24 @@ struct UsageView: View {
                             copyLedgerCSV()
                         } label: {
                             Label(String(localized: "复制账本 CSV"), systemImage: "doc.on.doc")
+                        }
+
+                        Divider()
+
+                        let archiveOn = viewModel.archiveState?.on
+                            ?? ((app.state?.settings?.requestArchive == true) || (app.state?.settings?.requestArchiveLocal == true))
+                        Button {
+                            guard let client = app.client else { return }
+                            Task {
+                                if await viewModel.toggleArchive(client: client, on: !archiveOn) != nil {
+                                    await app.refresh()
+                                }
+                            }
+                        } label: {
+                            Label(
+                                archiveOn ? String(localized: "关闭请求归档") : String(localized: "开启请求归档"),
+                                systemImage: archiveOn ? "archivebox.fill" : "archivebox"
+                            )
                         }
 
                         Divider()
@@ -227,8 +324,45 @@ struct UsageView: View {
                     ProgressView(String(localized: "正在统计用量…"))
                 }
             }
-            .sheet(item: $selectedRequest) { row in
-                UsageRequestDetailSheet(row: row, isMasked: maskAccounts, currency: app.currency)
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .request(let row):
+                    UsageRequestDetailSheet(row: row, viewModel: viewModel, isMasked: maskAccounts, currency: app.currency)
+                case .quotaHistory:
+                    UsageQuotaHistorySheet(viewModel: viewModel)
+                case .mcpUsage:
+                    UsageMCPActivitySheet(viewModel: viewModel)
+                case .quickPrice(let model):
+                    UsageUnpricedQuickPriceSheet(viewModel: viewModel, initialModel: model)
+                case .deletedProviders:
+                    UsageDeletedProvidersSheet(viewModel: viewModel)
+                case .recap:
+                    UsageRecapSheet(viewModel: viewModel)
+                case .quotaOrder:
+                    MagpieOrderSheet(
+                        title: String(localized: "订阅额度顺序"),
+                        footerText: String(localized: "按住右侧手柄拖动调整订阅额度卡片顺序，与桌面端用量页和菜单栏保持同步。"),
+                        items: quotaProviders.map { entry in
+                            let subtitle = entry.count > 1
+                                ? String(localized: "\(entry.provider) · \(entry.count) 个账号")
+                                : entry.provider
+                            return MagpieOrderItem(
+                                id: entry.provider,
+                                title: MagpiePrivacyMask.maskCompositeSubline(entry.sample.name, isMasked: maskAccounts),
+                                subtitle: subtitle,
+                                icon: entry.sample.icon ?? entry.provider,
+                                iconName: entry.sample.name
+                            )
+                        }
+                    ) { order in
+                        guard let client = app.client else { return String(localized: "未连接到服务器") }
+                        if let updated = await viewModel.arrangeQuotas(client: client, order: order) {
+                            app.syncSettings(updated)
+                            return nil
+                        }
+                        return viewModel.errorMessage ?? String(localized: "保存顺序失败")
+                    }
+                }
             }
         }
     }
@@ -367,9 +501,31 @@ struct UsageView: View {
     @ViewBuilder
     private var overviewSection: some View {
         if let usage = viewModel.usage {
+            // 统计范围切换（仅经由 magpie vs 包含本地会话）
+            Toggle(
+                String(localized: "包含本地 Agent 会话"),
+                isOn: Binding(
+                    get: { viewModel.viaAll },
+                    set: { on in
+                        viewModel.viaAll = on
+                        if let client = app.client {
+                            Task { await viewModel.load(client: client, resetLedger: false) }
+                        }
+                    }
+                )
+            )
+            .font(.subheadline)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .magpieCard()
+
             // 1. 订阅配额卡片优先展示 (Web Allowances 官方最前列！)
             if !viewModel.quotas.isEmpty {
                 quotasSection
+            }
+
+            if !viewModel.spendCaps.isEmpty {
+                UsageSpendCapsCard(cards: viewModel.spendCaps, currency: app.currency)
             }
 
             // 2. 4大核心指标看板
@@ -396,6 +552,7 @@ struct UsageView: View {
                     tint: MagpieTheme.purple,
                     groups: groups,
                     masksPrimaryName: false,
+                    showCacheHit: true,
                     isExpanded: $isModelsExpanded
                 )
             }
@@ -406,6 +563,7 @@ struct UsageView: View {
                     tint: MagpieTheme.cyan,
                     groups: groups,
                     masksPrimaryName: true,
+                    showCacheHit: true,
                     isExpanded: $isAccountsExpanded
                 )
             }
@@ -441,8 +599,44 @@ struct UsageView: View {
     private var quotasSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                MagpieSectionLabel(title: String(localized: "订阅额度与余量"), detail: String(localized: "\(viewModel.quotas.count) 个账户"))
+                MagpieSectionLabel(title: String(localized: "订阅额度与余量"), detail: String(localized: "\(displayedQuotas.count) 个账户"))
                 Spacer()
+                if displayedQuotas.count >= 2 {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            if allQuotasCollapsed {
+                                collapsedQuotaKeys.removeAll()
+                            } else {
+                                collapsedQuotaKeys = Set(displayedQuotas.map(quotaKey))
+                            }
+                        }
+                        MagpieHaptics.light()
+                    } label: {
+                        Label(
+                            allQuotasCollapsed ? String(localized: "全部展开") : String(localized: "全部折叠"),
+                            systemImage: allQuotasCollapsed ? "chevron.down" : "chevron.up"
+                        )
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MagpieTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(MagpieTheme.pill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if quotaProviders.count >= 2 {
+                    Button {
+                        activeSheet = .quotaOrder
+                    } label: {
+                        Label(String(localized: "调整顺序"), systemImage: "arrow.up.arrow.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MagpieTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(MagpieTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 if viewModel.isWarmingAll {
                     ProgressView().controlSize(.small)
                 } else if warmableAgents.count > 1 {
@@ -497,7 +691,7 @@ struct UsageView: View {
             }
 
             VStack(spacing: 8) {
-                ForEach(Array(viewModel.quotas.enumerated()), id: \.offset) { _, quota in
+                ForEach(Array(displayedQuotas.enumerated()), id: \.offset) { _, quota in
                     quotaCard(quota)
                 }
             }
@@ -537,7 +731,9 @@ struct UsageView: View {
     }
 
     private func quotaCard(_ quota: QuotaItemDTO) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let key = quotaKey(quota)
+        let isCollapsed = collapsedQuotaKeys.contains(key)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 MagpieIconView(icon: quota.icon ?? quota.provider, name: quota.name, size: 24, cornerRadius: 6)
 
@@ -547,6 +743,9 @@ struct UsageView: View {
                         .foregroundStyle(MagpieTheme.textPrimary)
                         .lineLimit(1)
 
+                    if quota.off == true {
+                        MagpieStatusChip(text: String(localized: "已停用"), color: MagpieTheme.amber)
+                    }
                     Text(quotaSubtitle(quota))
                         .font(.system(size: 9.5))
                         .foregroundStyle(MagpieTheme.textMuted)
@@ -579,9 +778,30 @@ struct UsageView: View {
                         .foregroundStyle(MagpieTheme.textMuted)
                 }
                 .buttonStyle(.plain)
+
+                // 单卡折叠/展开
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        if isCollapsed {
+                            collapsedQuotaKeys.remove(key)
+                        } else {
+                            collapsedQuotaKeys.insert(key)
+                        }
+                    }
+                    MagpieHaptics.light()
+                } label: {
+                    Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(MagpieTheme.textMuted)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCollapsed ? String(localized: "展开额度卡片") : String(localized: "折叠额度卡片"))
             }
 
-            if let readError = quota.readError, !readError.isEmpty {
+            if !isCollapsed {
+                if let readError = quota.readError, !readError.isEmpty {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 9.5))
@@ -626,6 +846,10 @@ struct UsageView: View {
                 }
             }
 
+            if quota.creditSummaryWindow != nil {
+                CreditActivityView(quota: quota)
+            }
+
             if let actions = quota.actions, !actions.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(actions) { action in
@@ -647,6 +871,7 @@ struct UsageView: View {
                     }
                 }
             }
+            }
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -660,6 +885,9 @@ struct UsageView: View {
 
     private func quotaWindowRow(_ win: QuotaItemDTO.QuotaWindowDTO, showsExpiry: Bool = true) -> some View {
         let tint = win.percentUsed > 80 ? MagpieTheme.amber : MagpieTheme.accent
+        let showLeft = app.state?.settings?.quotaLeft == true
+        let displayPct = showLeft ? 100 - win.percentUsed : win.percentUsed
+        let textOnly = win.isWalletWindow || win.text == true
         let expiring = showsExpiry ? win.expiringSoon : nil
         // 窗口名按上游规则本地化；名字已含周期（如 5 小时额度）时不再重复周期标签
         let formatted = MagpieQuotaFormat.localizedWindow(name: win.displayName, periodLabel: win.periodLabel)
@@ -685,27 +913,32 @@ struct UsageView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
-                Text(win.percentText)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(tint)
-                    .frame(minWidth: 34, alignment: .trailing)
-            }
-
-            // 进度槽：占比未知时不画填充，避免误读成 0%
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(MagpieTheme.pill)
-                        .frame(height: 3.5)
-
-                    if win.hasPercent {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(tint.gradient)
-                            .frame(width: max(geo.size.width * CGFloat(win.percentUsed / 100.0), 2), height: 3.5)
-                    }
+                if !textOnly {
+                    Text(win.percentText(showLeft: showLeft))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(tint)
+                        .frame(minWidth: 34, alignment: .trailing)
                 }
             }
-            .frame(height: 3.5)
+
+            if !textOnly || win.marker != nil {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(MagpieTheme.pill).frame(height: 3.5)
+                        if !textOnly && win.hasPercent && displayPct > 0 {
+                            Capsule().fill(tint.gradient)
+                                .frame(width: max(geo.size.width * CGFloat(displayPct / 100), 2), height: 3.5)
+                        }
+                        if let marker = win.marker, marker.isFinite {
+                            let fraction = CGFloat(min(max(showLeft ? 100 - marker : marker, 0), 100) / 100)
+                            Capsule().fill(MagpieTheme.textPrimary)
+                                .frame(width: 2, height: 7)
+                                .offset(x: max(0, geo.size.width - 2) * fraction)
+                        }
+                    }
+                }
+                .frame(height: win.marker == nil ? 3.5 : 7)
+            }
 
             let meta = quotaWindowMeta(win)
             if !meta.isEmpty || expiring != nil {
@@ -735,8 +968,9 @@ struct UsageView: View {
         if win.isCreditCount, let left = win.leftAmount {
             parts.append(String(localized: "剩余 \(QuotaFormat.amount(left))"))
         }
-        if let reset = win.resetsAt, !reset.isEmpty {
-            parts.append(String(localized: "\(QuotaFormat.shortDate(reset)) 重置"))
+        if app.state?.settings?.cardHide?.contains("resets") != true,
+           let reset = win.resetsAt, !reset.isEmpty {
+            parts.append(MagpieDateFormat.quotaResetDescription(reset))
         }
         return parts.joined(separator: " · ")
     }
@@ -789,6 +1023,7 @@ struct UsageView: View {
         tint: Color,
         groups: [UsageGroupDTO],
         masksPrimaryName: Bool = false,
+        showCacheHit: Bool = false,
         isExpanded: Binding<Bool>
     ) -> some View {
         let sorted = sortedGroups(groups)
@@ -882,6 +1117,11 @@ struct UsageView: View {
                                         .foregroundStyle(MagpieTheme.textPrimary)
                                     HStack(spacing: 4) {
                                         Text("\(group.calls ?? 0) 次 · \(group.formattedCost(in: app.currency))")
+                                        if showCacheHit, let hit = group.cacheHitRate {
+                                            Text(String(format: "· 命中 %.0f%%", hit * 100))
+                                                .foregroundStyle(group.isLowCacheHit ? MagpieTheme.red : MagpieTheme.textMuted)
+                                                .fontWeight(group.isLowCacheHit ? .semibold : .regular)
+                                        }
                                         if let tps = group.effectiveTPS, tps > 0 {
                                             Text(String(format: "· %.0f tok/s", tps))
                                                 .foregroundStyle(MagpieTheme.cyan)
@@ -1257,7 +1497,9 @@ struct UsageView: View {
                 .magpieLiquidSurface(cornerRadius: 12)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                // 缓存命中率 (带进度槽)
+                // 缓存命中率 (带进度槽；调用 ≥ 5 且低于 50% 标红，dc1b73a9)
+                let isLowHit = calls >= 5 && (cacheHit ?? 1.0) < 0.5
+                let hitColor: Color = isLowHit ? MagpieTheme.red : MagpieTheme.cyan
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(String(localized: "缓存命中率"))
@@ -1266,11 +1508,11 @@ struct UsageView: View {
                         Spacer()
                         Text(cacheHit != nil ? String(format: "%.1f%%", cacheHit! * 100) : "—")
                             .font(.system(size: 13, weight: .bold, design: .rounded))
-                            .foregroundStyle(MagpieTheme.cyan)
+                            .foregroundStyle(hitColor)
                     }
 
                     ProgressView(value: min(cacheHit ?? 0.0, 1.0), total: 1.0)
-                        .tint(MagpieTheme.cyan)
+                        .tint(hitColor)
                         .padding(.vertical, 2)
 
                     Text(String(localized: "Prompt 缓存复用率"))
@@ -1403,6 +1645,46 @@ struct UsageView: View {
                                 : (purposeOptions.first { $0.0 == viewModel.ledgerPurpose }?.1 ?? viewModel.ledgerPurpose),
                             active: !viewModel.ledgerPurpose.isEmpty
                         )
+                    }
+
+                    if let remotes = viewModel.ledger?.remotes, !remotes.isEmpty {
+                        Menu {
+                            Button(String(localized: "全部电脑")) { viewModel.ledgerComputer = ""; applyFilters() }
+                            Button(String(localized: "仅本机")) { viewModel.ledgerComputer = "this"; applyFilters() }
+                            ForEach(remotes) { remote in
+                                let key = "remote:\(remote.provider)"
+                                Button(remote.name) {
+                                    viewModel.ledgerComputer = key
+                                    applyFilters()
+                                }
+                            }
+                        } label: {
+                            filterMenuLabel(
+                                viewModel.ledgerComputer.isEmpty
+                                    ? String(localized: "电脑")
+                                    : (viewModel.ledgerComputer == "this"
+                                        ? String(localized: "仅本机")
+                                        : (remotes.first { "remote:\($0.provider)" == viewModel.ledgerComputer }?.name ?? viewModel.ledgerComputer)),
+                                active: !viewModel.ledgerComputer.isEmpty
+                            )
+                        }
+                    }
+
+                    if let labels = viewModel.ledger?.labels, !labels.isEmpty {
+                        Menu {
+                            Button(String(localized: "全部标签")) { viewModel.ledgerLabel = ""; applyFilters() }
+                            ForEach(labels) { item in
+                                Button("\(item.name) (\(item.n))") {
+                                    viewModel.ledgerLabel = item.name
+                                    applyFilters()
+                                }
+                            }
+                        } label: {
+                            filterMenuLabel(
+                                viewModel.ledgerLabel.isEmpty ? String(localized: "标签") : viewModel.ledgerLabel,
+                                active: !viewModel.ledgerLabel.isEmpty
+                            )
+                        }
                     }
 
                     Spacer(minLength: 0)
@@ -1645,7 +1927,7 @@ struct UsageView: View {
                 LazyVStack(spacing: 8) {
                     ForEach(viewModel.ledgerRows) { row in
                         Button {
-                            selectedRequest = row
+                            activeSheet = .request(row)
                         } label: {
                             ledgerCard(row)
                         }
@@ -1653,29 +1935,55 @@ struct UsageView: View {
                     }
                 }
 
-                if viewModel.ledgerHasMore {
-                    Button {
-                        if let client = app.client {
-                            Task { await viewModel.loadLedger(client: client, reset: false) }
-                        }
-                    } label: {
-                        HStack {
-                            if viewModel.isLedgerLoading {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.down.circle")
+                let totalPages = max(1, Int(ceil(Double(viewModel.ledgerTotal) / Double(max(1, viewModel.pageSize)))))
+                let currentPage = max(1, min(totalPages, ((viewModel.ledger?.offset ?? 0) / max(1, viewModel.pageSize)) + 1))
+                if viewModel.ledgerHasMore || totalPages > 1 {
+                    HStack(spacing: 10) {
+                        if totalPages > 1 {
+                            Menu {
+                                ForEach(1...min(totalPages, 50), id: \.self) { page in
+                                    Button(String(localized: "第 \(page) 页")) {
+                                        if let client = app.client {
+                                            Task { await viewModel.loadLedgerPage(client: client, page: page) }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label(String(localized: "第 \(currentPage)/\(totalPages) 页"), systemImage: "list.number")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(MagpieTheme.accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .magpieLiquidSurface(cornerRadius: 12)
                             }
-                            Text(String(localized: "加载更多记录"))
+                            .disabled(viewModel.isLedgerLoading)
                         }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(MagpieTheme.accent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .magpieLiquidSurface(cornerRadius: 12)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        if viewModel.ledgerHasMore {
+                            Button {
+                                if let client = app.client {
+                                    Task { await viewModel.loadLedger(client: client, reset: false) }
+                                }
+                            } label: {
+                                HStack {
+                                    if viewModel.isLedgerLoading {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    Text(String(localized: "加载更多记录"))
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(MagpieTheme.accent)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .magpieLiquidSurface(cornerRadius: 12)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(viewModel.isLedgerLoading)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(viewModel.isLedgerLoading)
                 }
             }
         }
@@ -1697,10 +2005,21 @@ struct UsageView: View {
                     MagpieIconView(icon: row.icon ?? row.agent, name: row.displayAgent, size: 24, cornerRadius: 6)
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(row.model ?? String(localized: "未知模型"))
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundStyle(MagpieTheme.textPrimary)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(row.model ?? String(localized: "未知模型"))
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.textPrimary)
+                                .lineLimit(1)
+                            if row.fastBoltCount > 0 {
+                                HStack(spacing: 1) {
+                                    ForEach(0..<row.fastBoltCount, id: \.self) { _ in
+                                        Image(systemName: "bolt.fill")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(MagpieTheme.amber)
+                                    }
+                                }
+                            }
+                        }
                         if let wire = row.wire, !wire.isEmpty, wire != row.model {
                             Text("→ \(wire)")
                                 .font(.system(size: 9.5, design: .monospaced))
@@ -2226,9 +2545,33 @@ private struct TokenDistributionChart: View {
 // MARK: - 请求详情面板 (UsageRequestDetailSheet)
 private struct UsageRequestDetailSheet: View {
     let row: UsageLedgerRowDTO
+    var viewModel: UsageViewModel? = nil
     var isMasked: Bool = false
     var currency: MagpieCurrency = .usd
+    @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @State private var showingRenameClient = false
+    @State private var clientNameDraft = ""
+
+    private var rawClientKey: String {
+        (row.agent ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canRenameCaller: Bool {
+        let key = rawClientKey
+        guard !key.isEmpty else { return false }
+        let lower = key.lowercased()
+        if lower == "other" || lower.hasPrefix("magpie") { return false }
+        let knownIDs = Set((app.state?.agents ?? []).map { $0.id.lowercased() })
+        return !knownIDs.contains(lower)
+    }
+
+    private var resolvedAgentDisplay: String {
+        if let custom = app.state?.settings?.clientLooks?[rawClientKey]?.name, !custom.isEmpty {
+            return custom
+        }
+        return row.displayAgent
+    }
 
     var body: some View {
         NavigationStack {
@@ -2278,7 +2621,25 @@ private struct UsageRequestDetailSheet: View {
 
                     VStack(alignment: .leading, spacing: 9) {
                         MagpieSectionLabel(title: String(localized: "请求明细"))
-                        info(String(localized: "Agent"), row.displayAgent)
+                        HStack(spacing: 8) {
+                            Text(String(localized: "Agent"))
+                                .font(.caption)
+                                .foregroundStyle(MagpieTheme.textMuted)
+                            Spacer()
+                            Text(resolvedAgentDisplay)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(MagpieTheme.textPrimary)
+                                .lineLimit(1)
+                            if canRenameCaller && viewModel != nil {
+                                Button(String(localized: "重命名…")) {
+                                    clientNameDraft = app.state?.settings?.clientLooks?[rawClientKey]?.name ?? ""
+                                    showingRenameClient = true
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(MagpieTheme.accent)
+                                .buttonStyle(.plain)
+                            }
+                        }
                         info(String(localized: "提供方"), MagpiePrivacyMask.maskCompositeSubline(row.displayProvider, isMasked: isMasked))
                         info(String(localized: "模型"), row.model)
                         if let requested = row.requested, !requested.isEmpty, requested != row.model {
@@ -2289,9 +2650,25 @@ private struct UsageRequestDetailSheet: View {
                         info(String(localized: "耗时"), row.millis.map { RoutingFormat.latency($0) })
                         info(String(localized: "时间"), MagpieDateFormat.fullLocalTimestamp(row.time))
                         info(String(localized: "来源"), MagpieQuotaFormat.localizedLedgerSource(row.source))
+                        if let upstream = row.upstreamStatus, upstream > 0, upstream != row.status {
+                            info(String(localized: "上游状态码"), "HTTP \(upstream)")
+                        }
+                        if let effort = row.askedEffort, !effort.isEmpty {
+                            info(String(localized: "请求推理档"), effort)
+                        }
+                        if let reqType = row.requestType, !reqType.isEmpty {
+                            info(String(localized: "请求类型"), reqType)
+                        }
+                        if row.usageUnknown == true {
+                            info(String(localized: "用量回报"), String(localized: "上游未返回 Token 用量"))
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .magpieCard()
+
+                    if let viewModel, (row.session?.isEmpty == false) {
+                        UsageRequestContentSection(row: row, viewModel: viewModel)
+                    }
                 }
                 .padding(16)
             }
@@ -2302,6 +2679,25 @@ private struct UsageRequestDetailSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(String(localized: "完成")) { dismiss() }
                 }
+            }
+            .alert(String(localized: "重命名调用方"), isPresented: $showingRenameClient) {
+                TextField(String(localized: "输入易读名称（留空恢复默认）"), text: $clientNameDraft)
+                Button(String(localized: "取消"), role: .cancel) {}
+                Button(String(localized: "保存")) {
+                    guard let client = app.client, let viewModel else { return }
+                    let key = rawClientKey
+                    let nextName = clientNameDraft
+                    Task {
+                        _ = await viewModel.setClientLook(
+                            client: client,
+                            app: app,
+                            clientKey: key,
+                            name: nextName
+                        )
+                    }
+                }
+            } message: {
+                Text(String(localized: "为未知调用方 \(rawClientKey) 设置自定义名称（最多 48 字），将在用量、请求和会话页统一显示。"))
             }
         }
     }

@@ -9,6 +9,7 @@ final class GroupsViewModel {
     var pools: [GroupPoolDTO] = []
     var deciders: [GroupModelRefDTO] = []
     var drawers: [GroupModelRefDTO] = []
+    var media: [GroupModelRefDTO] = []
     var skippable: [GroupSkippableDTO] = []
     var templates: [GroupTemplateDTO] = []
     var skip: [String] = []
@@ -21,6 +22,9 @@ final class GroupsViewModel {
     var links: [String: GroupShareMineDTO] = [:]
     var fromLinks: [String: GroupShareFromDTO] = [:]
     var savingsByGroup: [String: GroupSavingDTO] = [:]
+    var routingSaved: RoutingSavedDTO?
+    var savingsPeriod: String = "30d"
+    var groupTokens: GroupTokensResponseDTO?
     var isLoading = false
     var isOperating = false
     var errorMessage: String?
@@ -33,15 +37,163 @@ final class GroupsViewModel {
         do {
             async let groupsTask = client.send(.get("/api/groups"), as: GroupsResponseDTO.self)
             async let savingsTask = try? client.send(.get("/api/groups/savings"), as: [String: GroupSavingDTO].self)
+            async let savedTask = try? client.send(
+                .get("/api/groups/saved", query: [URLQueryItem(name: "period", value: savingsPeriod)]),
+                as: RoutingSavedDTO.self
+            )
+            async let tokensTask = try? client.send(.get("/api/usage/groups"), as: GroupTokensResponseDTO.self)
             let res = try await groupsTask
             apply(res)
             if let savings = await savingsTask {
                 savingsByGroup = savings
             }
+            if let saved = await savedTask {
+                routingSaved = saved
+            }
+            if let tokens = await tokensTask {
+                groupTokens = tokens
+            }
         } catch {
             errorMessage = APIError.message(for: error)
         }
         isLoading = false
+    }
+
+    func loadRoutingSaved(client: MagpieAPIClient, period: String) async {
+        savingsPeriod = period
+        if let saved = try? await client.send(
+            .get("/api/groups/saved", query: [URLQueryItem(name: "period", value: period)]),
+            as: RoutingSavedDTO.self
+        ) {
+            routingSaved = saved
+        }
+    }
+
+    func fetchSavedProof(client: MagpieAPIClient, groupID: String, period: String? = nil) async -> SavedProofDTO? {
+        let p = period ?? savingsPeriod
+        do {
+            return try await client.send(
+                .get("/api/groups/saved/proof", query: [
+                    URLQueryItem(name: "period", value: p),
+                    URLQueryItem(name: "group", value: groupID)
+                ]),
+                as: SavedProofDTO.self
+            )
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    func draftGroup(
+        client: MagpieAPIClient,
+        prompt: String,
+        editing: GroupDTO?,
+        job: String? = nil
+    ) async -> GroupDraftReplyDTO? {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        let currentReq: GroupSaveRequest? = editing.map {
+            GroupSaveRequest.saving(draft: $0.draft, editing: $0, from: $0.id)
+        }
+        let body = GroupDraftRequest(
+            prompt: prompt,
+            lang: Locale.current.language.languageCode?.identifier,
+            current: currentReq,
+            job: job
+        )
+        do {
+            return try await client.send(
+                .post("/api/groups/draft", body: body),
+                as: GroupDraftReplyDTO.self,
+                timeout: 120
+            )
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    func pollDraftStep(client: MagpieAPIClient, job: String) async -> GroupDraftStepDTO? {
+        try? await client.send(
+            .get("/api/groups/draft", query: [URLQueryItem(name: "job", value: job)]),
+            as: GroupDraftStepDTO.self,
+            timeout: 10
+        )
+    }
+
+    func replayGroup(
+        client: MagpieAPIClient,
+        request: GroupSaveRequest,
+        of groupID: String?
+    ) async -> GroupReplayResultDTO? {
+        isOperating = true
+        errorMessage = nil
+        defer { isOperating = false }
+        do {
+            return try await client.send(
+                .post("/api/groups/replay", body: GroupReplayRequest(group: request, of: groupID)),
+                as: GroupReplayResultDTO.self,
+                timeout: 45
+            )
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    /// 实时试算预览：不修改任何状态，返回按当前策略下一条请求将去往的成员与账号顺序。
+    func planGroup(
+        client: MagpieAPIClient,
+        request: GroupSaveRequest
+    ) async -> GroupPlanDTO? {
+        try? await client.send(
+            .post("/api/groups/plan", body: GroupPlanRequest(group: request)),
+            as: GroupPlanDTO.self,
+            timeout: 20
+        )
+    }
+
+    func loadHistory(client: MagpieAPIClient, id: String) async -> [GroupVersionDTO] {
+        do {
+            let res: GroupHistoryResponseDTO = try await client.send(
+                .post("/api/groups/history", body: GroupActionBody(id: id)),
+                as: GroupHistoryResponseDTO.self
+            )
+            return res.versions
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return []
+        }
+    }
+
+    func restoreVersion(client: MagpieAPIClient, id: String, version: Int) async -> Bool {
+        await perform(client: client, path: "/api/groups/restore", body: GroupActionBody(id: id, version: version))
+    }
+
+    func hideSavingsCard(client: MagpieAPIClient, showCard: Bool) async -> Bool {
+        struct Body: Encodable { let card: Bool }
+        do {
+            _ = try await client.sendData(try Endpoint.post("/api/settings/savings", body: Body(card: showCard)))
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
+    }
+
+    func setGroupTokens(client: MagpieAPIClient, on: Bool) async -> SettingsDTO? {
+        struct Body: Encodable { let on: Bool }
+        do {
+            return try await client.send(
+                try Endpoint.post("/api/settings/group-tokens", body: Body(on: on)),
+                as: SettingsDTO.self
+            )
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
     }
 
     private func apply(_ res: GroupsResponseDTO) {
@@ -50,6 +202,7 @@ final class GroupsViewModel {
         pools = res.pools ?? []
         deciders = res.deciders ?? []
         drawers = res.drawers ?? []
+        media = res.media ?? []
         skippable = res.skippable ?? []
         skip = res.skip ?? []
         templates = res.templates ?? []
@@ -65,24 +218,31 @@ final class GroupsViewModel {
 
     // MARK: - 动作
 
-    func save(client: MagpieAPIClient, draft: GroupDraft, from: String?) async -> Bool {
-        let request = GroupSaveRequest(
-            id: draft.id,
-            name: draft.name,
-            members: draft.members,
-            routing: draft.routing,
-            affinity: draft.affinity,
-            unlists: draft.unlists,
-            sink: draft.sink,
-            keys: draft.keys,
-            accounts: draft.accounts,
-            classifier: draft.classifier,
-            classifierMore: draft.classifierMore,
-            classifyPrompt: draft.classifyPrompt,
-            rules: draft.rules,
-            from: from
-        )
+    func save(
+        client: MagpieAPIClient,
+        draft: GroupDraft,
+        editing: GroupDTO? = nil,
+        from: String?
+    ) async -> Bool {
+        let request = GroupSaveRequest.saving(draft: draft, editing: editing, from: from)
         return await perform(client: client, path: "/api/groups/save", body: request)
+    }
+
+    /// 调整路由组内部模型来源（成员）的优先级与故障转移顺序。
+    func reorderMembers(
+        client: MagpieAPIClient,
+        group: GroupDTO,
+        members: [String]
+    ) async -> Bool {
+        let request = GroupSaveRequest.reordering(group: group, members: members)
+        return await perform(client: client, path: "/api/groups/save", body: request)
+    }
+
+    /// 调整路由组列表的展示顺序与 Agent 模型选择器中的排列顺序（官方 `POST /api/groups/arrange`）。
+    func arrange(client: MagpieAPIClient, order: [String]) async -> Bool {
+        let hiddenIDs = groups.filter { $0.hidden == true }.map(\.id)
+        let fullOrder = order + hiddenIDs.filter { !order.contains($0) }
+        return await perform(client: client, path: "/api/groups/arrange", body: GroupActionBody(order: fullOrder))
     }
 
     func setOfOne(client: MagpieAPIClient, on: Bool) async -> Bool {
@@ -101,13 +261,17 @@ final class GroupsViewModel {
             )
             return res.results.first
         } catch {
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = APIError.message(for: error)
             return nil
         }
     }
 
     func delete(client: MagpieAPIClient, id: String) async -> Bool {
         await perform(client: client, path: "/api/groups/delete", body: GroupActionBody(id: id))
+    }
+
+    func deleteMultiple(client: MagpieAPIClient, ids: [String]) async -> Bool {
+        await perform(client: client, path: "/api/groups/delete", body: GroupActionBody(ids: ids))
     }
 
     func copy(client: MagpieAPIClient, id: String, name: String) async -> Bool {
@@ -222,19 +386,24 @@ final class GroupsViewModel {
                 timeout: 30
             )
         } catch {
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = APIError.message(for: error)
             return nil
         }
     }
 
-    /// 发布或更新分享链接到 usemagpie.ai（`POST /api/groups/publish`）。
-    func publishGroup(client: MagpieAPIClient, id: String, meta: GroupShareMetaDTO) async -> GroupShareMineDTO? {
+    /// 发布或更新分享链接到 usemagpie.ai（`POST /api/groups/publish`），可选 `over` 指定覆盖版本。
+    func publishGroup(
+        client: MagpieAPIClient,
+        id: String,
+        meta: GroupShareMetaDTO,
+        over: Int? = nil
+    ) async -> GroupShareMineDTO? {
         isOperating = true
         errorMessage = nil
         defer { isOperating = false }
         do {
             let res: GroupsResponseDTO = try await client.send(
-                .post("/api/groups/publish", body: GroupActionBody(id: id, meta: meta)),
+                .post("/api/groups/publish", body: GroupActionBody(id: id, meta: meta, over: over)),
                 as: GroupsResponseDTO.self,
                 timeout: 30
             )
@@ -242,7 +411,7 @@ final class GroupsViewModel {
             MagpieHaptics.success()
             return res.published ?? res.links?[id]
         } catch {
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = APIError.message(for: error)
             return nil
         }
     }
@@ -250,6 +419,75 @@ final class GroupsViewModel {
     /// 撤下已分享的路由组链接（`POST /api/groups/unpublish`）。
     func unpublishGroup(client: MagpieAPIClient, id: String) async -> Bool {
         await perform(client: client, path: "/api/groups/unpublish", body: GroupActionBody(id: id))
+    }
+
+    /// 获取分享组的跨机管理令牌（`POST /api/groups/token`）。
+    func fetchShareToken(client: MagpieAPIClient, id: String) async -> String? {
+        struct TokenResponse: Decodable { let token: String }
+        do {
+            let res = try await client.send(.post("/api/groups/token", body: GroupActionBody(id: id)), as: TokenResponse.self)
+            return res.token
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return nil
+        }
+    }
+
+    /// 检查已分享路由组是否在其他电脑被更新或撤下（`POST /api/groups/status`）。
+    func checkShareStatus(client: MagpieAPIClient, id: String) async -> GroupShareStatusDTO? {
+        struct StatusResponse: Decodable {
+            let status: GroupShareStatusDTO
+            let groups: GroupsResponseDTO?
+        }
+        do {
+            let res = try await client.send(.post("/api/groups/status", body: GroupActionBody(id: id)), as: StatusResponse.self)
+            if let groups = res.groups {
+                apply(groups)
+            }
+            return res.status
+        } catch {
+            return nil
+        }
+    }
+
+    /// 设置是否自动接收来自其他电脑的共享路由组新版本（`POST /api/groups/auto`）。
+    func setShareAuto(client: MagpieAPIClient, id: String, on: Bool) async -> Bool {
+        await perform(client: client, path: "/api/groups/auto", body: GroupActionBody(id: id, on: on))
+    }
+
+    /// 使用管理令牌纳管已分享路由组（`POST /api/groups/manage`）。
+    func manageSharedGroup(
+        client: MagpieAPIClient,
+        text: String,
+        into: String? = nil,
+        use: [String: String]? = nil
+    ) async -> Bool {
+        await perform(client: client, path: "/api/groups/manage", body: GroupActionBody(text: text, into: into, use: use))
+    }
+
+    /// 拉取所有订阅/共享路由组的待更新列表（`POST /api/groups/updates`）。
+    var shareUpdates: [String: GroupShareUpdateDTO] = [:]
+
+    func fetchShareUpdates(client: MagpieAPIClient) async {
+        struct UpdatesResponse: Decodable {
+            let updates: [String: GroupShareUpdateDTO]?
+            let groups: GroupsResponseDTO?
+        }
+        if let res = try? await client.send(.post("/api/groups/updates", body: GroupActionBody()), as: UpdatesResponse.self) {
+            shareUpdates = res.updates ?? [:]
+            if let groups = res.groups {
+                apply(groups)
+            }
+        }
+    }
+
+    /// 忽略某个共享路由组的当前更新版本（`POST /api/groups/passover`）。
+    func passOverShareUpdate(client: MagpieAPIClient, id: String, version: Int) async -> Bool {
+        let ok = await perform(client: client, path: "/api/groups/passover", body: GroupActionBody(id: id, version: version))
+        if ok {
+            shareUpdates.removeValue(forKey: id)
+        }
+        return ok
     }
 
     private struct GroupActionBody: Encodable {
@@ -269,6 +507,9 @@ final class GroupsViewModel {
         var source: String? = nil
         var into: String? = nil
         var use: [String: String]? = nil
+        var version: Int? = nil
+        var ids: [String]? = nil
+        var over: Int? = nil
     }
 
     private func perform<Body: Encodable>(client: MagpieAPIClient, path: String, body: Body) async -> Bool {
@@ -285,9 +526,17 @@ final class GroupsViewModel {
             MagpieHaptics.success()
             return true
         } catch {
-            errorMessage = APIError.message(for: error)
+            errorMessage = APIError.isCancellation(error) ? nil : Self.friendlyError(error)
             return false
         }
+    }
+
+    static func friendlyError(_ error: Error) -> String {
+        if case let APIError.http(_, message) = error,
+           let items = GroupInUseDTO.parse(fromWhyJSON: message), !items.isEmpty {
+            return GroupInUseDTO.formattedSummary(from: items)
+        }
+        return (error as? APIError)?.errorDescription ?? error.localizedDescription
     }
 
     func group(ref: String) -> GroupDTO? {
@@ -296,5 +545,39 @@ final class GroupsViewModel {
 
     func group(id: String) -> GroupDTO? {
         groups.first { $0.id == id }
+    }
+
+    /// 校验路由组模型匹配正则，并返回匹配到的模型与拼写纠错建议（`POST /api/groups/patterns`）。
+    func checkPatterns(
+        client: MagpieAPIClient,
+        patterns: [String],
+        provider: String = ""
+    ) async -> [GroupPatternCheckDTO] {
+        struct Body: Encodable {
+            let patterns: [String]
+            let provider: String
+        }
+        do {
+            return try await client.send(
+                .post("/api/groups/patterns", body: Body(patterns: patterns, provider: provider)),
+                as: [GroupPatternCheckDTO].self
+            )
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return []
+        }
+    }
+
+    /// 开关路由页名称点击跳转链接（`POST /api/settings/name-links`）。
+    func setNameLinks(client: MagpieAPIClient, on: Bool) async -> Bool {
+        struct Body: Encodable { let on: Bool }
+        do {
+            _ = try await client.sendData(try Endpoint.post("/api/settings/name-links", body: Body(on: on)))
+            MagpieHaptics.light()
+            return true
+        } catch {
+            errorMessage = APIError.message(for: error)
+            return false
+        }
     }
 }
