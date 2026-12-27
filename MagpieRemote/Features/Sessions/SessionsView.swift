@@ -5,10 +5,25 @@ import UIKit
 /// 支持 Agent 品牌标识、Token 开销、花费、检索以及完整 Transcript 对话流查看。
 struct SessionsView: View {
     @Environment(AppModel.self) private var app
+    var body: some View {
+        if let client = app.client {
+            SessionsPage(client: client)
+                .id(ObjectIdentifier(client))
+        } else {
+            ContentUnavailableView(String(localized: "未连接"), systemImage: "wifi.slash")
+        }
+    }
+}
+
+private struct SessionsPage: View {
+    let client: MagpieAPIClient
+    @Environment(AppModel.self) private var app
     @Namespace private var zoomNamespace
     @State private var viewModel = SessionsViewModel()
-    @State private var searchText = ""
-    @State private var showingManage = SessionsView.devOpensManage
+    @State private var refreshID = 0
+    @State private var lastRefreshID = 0
+    @State private var position = ScrollPosition(idType: String.self)
+    @State private var showingManage = SessionsPage.devOpensManage
 
     /// DEBUG 联调：`MAGPIE_DEV_SESSIONS_MANAGE=1` 启动即打开会话管理。
     private static var devOpensManage: Bool {
@@ -18,36 +33,9 @@ struct SessionsView: View {
         return false
         #endif
     }
-    @State private var selectedAgent = ""
-    /// 筛选条可用宽度，用来决定一行放几个 Agent，其余收进「更多」。
-    @State private var filterWidth: CGFloat = 0
-
-    private var agents: [String] {
-        Array(Set(viewModel.sessions.map(\.agent))).sorted()
-    }
-
-    private var filteredSessions: [SessionDTO] {
-        var list = viewModel.sessions
-        if !selectedAgent.isEmpty {
-            list = list.filter { $0.agent == selectedAgent }
-        }
-        guard !searchText.isEmpty else { return list }
-        return list.filter {
-            $0.displayTitle.localizedCaseInsensitiveContains(searchText)
-                || $0.agent.localizedCaseInsensitiveContains(searchText)
-                || $0.id.localizedCaseInsensitiveContains(searchText)
-        }
-    }
-
-    private var totalTokens: Int {
-        filteredSessions.reduce(0) { $0 + $1.totalTokens }
-    }
-
-    private var totalCost: Double {
-        filteredSessions.reduce(0) { $0 + $1.effectiveCost }
-    }
 
     var body: some View {
+        @Bindable var model = viewModel
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
@@ -63,33 +51,12 @@ struct SessionsView: View {
                     }
 
                     statsCard
-                    agentFilter
+                    SessionAgentFilter(model: viewModel)
 
-                    if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !viewModel.query.isEmpty {
                         saidSearchSection
                     }
-
-                    if filteredSessions.isEmpty && viewModel.saidHits.isEmpty && !viewModel.isSearchingSaid {
-                        emptyState
-                    } else if !filteredSessions.isEmpty {
-                        if !viewModel.saidHits.isEmpty {
-                            MagpieSectionLabel(
-                                title: String(localized: "匹配标题的会话"),
-                                detail: "\(filteredSessions.count)"
-                            )
-                        }
-                        MagpieGlassGroup(spacing: 10) {
-                            LazyVStack(spacing: 10) {
-                                ForEach(filteredSessions, id: \.listID) { session in
-                                    NavigationLink(value: session) {
-                                        SessionCard(session: session, currency: app.currency)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .matchedTransitionSource(id: session.listID, in: zoomNamespace)
-                                }
-                            }
-                        }
-                    }
+                    sessionResults
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -97,23 +64,31 @@ struct SessionsView: View {
                 .magpieReadableContent()
             }
             .magpiePageBackground()
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索会话标题、对话内容或 Agent…"))
-            .task(id: "\(searchText)|\(selectedAgent)") {
-                let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if q.isEmpty {
-                    viewModel.saidHits = []
-                    return
+            .scrollPosition($position, anchor: .top)
+            .scrollDismissesKeyboard(.interactively)
+            .searchable(text: $model.searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "搜索会话标题、对话内容或 Agent…"))
+            .onChange(of: viewModel.searchRevision) { position.scrollTo(edge: .top) }
+            .onChange(of: app.isConnected) { _, online in
+                if online {
+                    refreshID += 1
+                    viewModel.retrySearchAfterReconnect()
                 }
-                try? await Task.sleep(for: .milliseconds(300))
-                if Task.isCancelled { return }
-                if let client = app.client {
-                    await viewModel.searchSaid(client: client, query: q, agent: selectedAgent)
-                }
+            }
+            .task(id: viewModel.localRevision) {
+                guard viewModel.filtering else { return }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                await viewModel.filterLocally()
+            }
+            .task(id: viewModel.searchRevision) {
+                guard viewModel.isSearchingSaid else { return }
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                await viewModel.searchSaid(client: client)
             }
             .navigationTitle(String(localized: "会话"))
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .navigationDestination(for: SessionDTO.self) { session in
-                SessionDetailView(session: session)
+                SessionDetailView(session: session, client: client)
+                    .id(session.listID)
                     .environment(viewModel)
                     .navigationTransition(.zoom(sourceID: session.listID, in: zoomNamespace))
             }
@@ -121,9 +96,7 @@ struct SessionsView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Button {
-                            if let client = app.client {
-                                Task { await viewModel.load(client: client) }
-                            }
+                            refreshID += 1
                         } label: {
                             Label(String(localized: "刷新"), systemImage: "arrow.clockwise")
                         }
@@ -142,32 +115,66 @@ struct SessionsView: View {
                 SessionsManageSheet()
             }
             .overlay {
-                if viewModel.isLoading && viewModel.sessions.isEmpty {
+                if viewModel.isLoading && viewModel.index.sessions.isEmpty {
                     ProgressView(String(localized: "加载会话中…"))
                 }
             }
-            .task {
-                if let client = app.client, viewModel.sessions.isEmpty {
-                    await viewModel.loadToCompletion(client: client)
+            .task(id: refreshID) {
+                if !viewModel.loaded || refreshID != lastRefreshID {
+                    lastRefreshID = refreshID
+                    await viewModel.load(client: client)
                 }
             }
-            .refreshable {
-                if let client = app.client {
-                    await viewModel.loadToCompletion(client: client)
+            .refreshable { await viewModel.load(client: client) }
+            .onDisappear { viewModel.cancelLoad() }
+        }
+    }
+
+    @ViewBuilder
+    private var sessionResults: some View {
+        let sessions = viewModel.index.sessions
+        let count = viewModel.result.rows.count
+        if count > 0 {
+            if !viewModel.saidHits.isEmpty {
+                MagpieSectionLabel(title: String(localized: "匹配标题的会话"), detail: String(count))
+            }
+            let rows = viewModel.visibleRows
+            LazyVStack(spacing: 10) {
+                ForEach(rows) { row in
+                    let session = sessions[row.offset]
+                    NavigationLink(value: session) {
+                        SessionCard(session: session, currency: app.currency)
+                    }
+                    .buttonStyle(.plain)
+                    .matchedTransitionSource(id: row.id, in: zoomNamespace)
                 }
+                if rows.count < count {
+                    ProgressView()
+                        .id(rows.count)
+                        .onAppear { viewModel.showMore() }
+                }
+            }
+            .scrollTargetLayout()
+        } else if viewModel.loaded && !viewModel.filtering && viewModel.saidHits.isEmpty && !viewModel.isSearchingSaid {
+            if viewModel.query.isEmpty && viewModel.selectedAgent.isEmpty {
+                emptyState
+            } else {
+                Text(String(localized: "没有匹配的本地会话"))
+                    .foregroundStyle(.secondary)
+                    .padding()
             }
         }
     }
 
     private var statsCard: some View {
         HStack(spacing: 0) {
-            sessionStat(String(localized: "会话"), "\(filteredSessions.count)", tint: MagpieTheme.accent)
+            sessionStat(String(localized: "会话"), "\(viewModel.result.rows.count)", tint: MagpieTheme.accent)
             divider
-            sessionStat(String(localized: "Tokens"), UsageDTO.formatTokens(totalTokens), tint: MagpieTheme.purple)
+            sessionStat(String(localized: "Tokens"), UsageDTO.formatTokens(viewModel.result.tokens), tint: MagpieTheme.purple)
             divider
-            sessionStat(String(localized: "费用"), app.currency.formatSummary(totalCost), tint: MagpieTheme.green)
+            sessionStat(String(localized: "费用"), app.currency.formatSummary(viewModel.result.cost), tint: MagpieTheme.green)
             divider
-            sessionStat(String(localized: "智能体"), "\(agents.count)", tint: MagpieTheme.cyan)
+            sessionStat(String(localized: "智能体"), "\(viewModel.index.agents.count)", tint: MagpieTheme.cyan)
         }
         .magpieLiquidCard(padding: 13, cornerRadius: 18)
     }
@@ -188,90 +195,91 @@ struct SessionsView: View {
             .frame(width: 1, height: 24)
     }
 
-    /// 一行放不下的 Agent 收进末尾的「更多」菜单，不再横向滚出屏幕。
-    private var agentFilter: some View {
-        let items: [(id: String, title: String)] = [("", String(localized: "全部"))]
-            + agents.map { agent in
-                (agent, viewModel.sessions.first { $0.agent == agent }?.displayAgent ?? agent)
-            }
-        let titles = items.map(\.title)
-        let selectedIndex = items.firstIndex { $0.id == selectedAgent }
-        let visibleCount = filterWidth > 0
-            ? Self.visibleChipCount(
-                widths: titles.map(Self.chipWidth),
-                available: filterWidth,
-                spacing: Self.chipSpacing,
-                moreWidth: { visible in
-                    if let selectedIndex, selectedIndex >= visible {
-                        return Self.moreChipWidth(titles[selectedIndex])
-                    }
-                    return Self.moreChipWidth(String(localized: "更多"))
-                }
-            )
-            : items.count
-        let overflow = Array(items.dropFirst(visibleCount))
-
-        return HStack(spacing: Self.chipSpacing) {
-            ForEach(items.prefix(visibleCount), id: \.id) { item in
-                agentChip(item.id, item.title)
-            }
-            if !overflow.isEmpty {
-                moreAgentsChip(overflow)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
-    }
-
-    private func moreAgentsChip(_ overflow: [(id: String, title: String)]) -> some View {
-        let selected = overflow.first { $0.id == selectedAgent }
-        let isActive = selected != nil
-        return Menu {
-            ForEach(overflow, id: \.id) { item in
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        selectedAgent = item.id
-                    }
-                    MagpieHaptics.light()
-                } label: {
-                    if item.id == selectedAgent {
-                        Label(item.title, systemImage: "checkmark")
-                    } else {
-                        Text(item.title)
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: Self.moreChevronGap) {
-                Text(selected?.title ?? String(localized: "更多"))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: Self.moreChevronSize, weight: .bold))
-            }
-            .font(.system(size: 11, weight: .semibold))
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(isActive ? MagpieTheme.accentSoft : MagpieTheme.pill)
-            .foregroundStyle(isActive ? MagpieTheme.accent : MagpieTheme.textSecondary)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule().stroke(
-                    isActive ? MagpieTheme.accent.opacity(0.3) : MagpieTheme.borderSubtle,
-                    lineWidth: 0.7
+    @ViewBuilder
+    private var saidSearchSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                MagpieSectionLabel(
+                    title: String(localized: "对话内容匹配"),
+                    detail: viewModel.saidHits.isEmpty ? nil : "\(viewModel.saidHits.count)\(viewModel.saidCut ? "+" : "")"
                 )
-            )
-            .fixedSize()
+                Spacer()
+                if viewModel.isSearchingSaid {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if let error = viewModel.saidError {
+                Text(String(localized: "全文搜索失败，仍显示本地匹配结果。") + " " + error)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if !viewModel.saidHits.isEmpty {
+                LazyVStack(spacing: 8) {
+                    ForEach(viewModel.saidHits) { item in
+                        NavigationLink(value: item.asSessionDTO()) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 7) {
+                                    MagpieIconView(icon: item.agent, name: item.agent, size: 18, cornerRadius: 5)
+                                    Text(item.displayTitle)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(MagpieTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if let role = item.hit.role, !role.isEmpty {
+                                        MagpieStatusChip(text: role, color: MagpieTheme.cyan)
+                                    }
+                                }
+
+                                let before = item.hit.before ?? ""
+                                let match = item.hit.match ?? ""
+                                let after = item.hit.after ?? ""
+                                Text("\(Text(before).foregroundStyle(MagpieTheme.textMuted))\(Text(match).foregroundStyle(MagpieTheme.accent).bold())\(Text(after).foregroundStyle(MagpieTheme.textMuted))")
+                                    .font(.caption)
+                                    .lineLimit(3)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .magpieLiquidCard(padding: 11, cornerRadius: 16)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .scrollTargetLayout()
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(String(localized: "更多 Agent"))
-        .accessibilityValue(selected?.title ?? "")
     }
 
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 72, height: 72)
+                    .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 0.8))
+                    .shadow(color: MagpieTheme.accent.opacity(0.1), radius: 10, y: 4)
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 28))
+                    .foregroundStyle(MagpieTheme.textMuted)
+            }
+            Text(String(localized: "暂无会话历史"))
+                .font(.headline)
+                .foregroundStyle(MagpieTheme.textPrimary)
+            Text(String(localized: "当有 Agent 通过 magpie 网关发起调用时，历史记录将自动归集在此。"))
+                .font(.subheadline)
+                .foregroundStyle(MagpieTheme.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 40)
+    }
+}
+
+extension SessionsView {
     // MARK: 筛选条排布
 
     static let chipSpacing: CGFloat = 7
-    private static let moreChevronSize: CGFloat = 8
-    private static let moreChevronGap: CGFloat = 3
+    fileprivate static let moreChevronSize: CGFloat = 8
+    fileprivate static let moreChevronGap: CGFloat = 3
     private static let chipFont = UIFont.systemFont(ofSize: 11, weight: .semibold)
 
     /// 与 `agentChip` 的样式一致：文字宽 + 左右各 11pt 内边距，再留 2pt 余量给描边与取整。
@@ -306,100 +314,116 @@ struct SessionsView: View {
         return max(count, 1)
     }
 
+    static func chipLayout(titles: [String], selected: Int?, available: CGFloat) -> (count: Int, title: String, width: CGFloat) {
+        let more = String(localized: "更多")
+        let widths = titles.map(chipWidth)
+        let defaultWidth = moreChipWidth(more)
+        let budget = max(0, available - (widths.first ?? 0) - chipSpacing)
+        // 名字连同「全部」也放不下时，菜单回退到短标题，完整选中项仍在菜单和辅助功能中。
+        let selection = selected.flatMap { i in
+            titles.indices.contains(i) && moreChipWidth(titles[i]) <= budget ? titles[i] : nil
+        }
+        let selectedWidth = selection.map(moreChipWidth) ?? defaultWidth
+        let count = visibleChipCount(widths: widths, available: available, spacing: chipSpacing) { visible in
+            (selected ?? -1) >= visible ? selectedWidth : defaultWidth
+        }
+        let remaining = available - widths.prefix(count).reduce(0, +) - CGFloat(count) * chipSpacing
+        let title = (selected ?? -1) >= count ? selection ?? more : more
+        return (count, title, min(moreChipWidth(title), max(0, remaining)))
+    }
+}
+
+private struct SessionAgentFilter: View {
+    /// 一行放不下的 Agent 收进末尾的「更多」菜单，不再横向滚出屏幕。
+    let model: SessionsViewModel
+    @State private var filterWidth: CGFloat = 0
+
+    var body: some View {
+        let items: [(id: String, title: String)] = [("", String(localized: "全部"))] + model.index.agents
+        let layout = SessionsView.chipLayout(
+            titles: items.map(\.title), selected: items.firstIndex { $0.id == model.selectedAgent }, available: filterWidth
+        )
+        let overflow = Array(items.dropFirst(layout.count))
+        return HStack(spacing: SessionsView.chipSpacing) {
+            ForEach(items.prefix(layout.count), id: \.id) { item in
+                agentChip(item.id, item.title)
+            }
+            if !overflow.isEmpty {
+                moreAgentsChip(overflow, title: layout.title, width: layout.width)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+    }
+
+    private func moreAgentsChip(_ overflow: [(id: String, title: String)], title: String, width: CGFloat) -> some View {
+        let selected = overflow.first { $0.id == model.selectedAgent }
+        let isActive = selected != nil
+        return Menu {
+            ForEach(overflow, id: \.id) { item in
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        model.selectedAgent = item.id
+                    }
+                    MagpieHaptics.light()
+                } label: {
+                    if item.id == model.selectedAgent {
+                        Label(item.title, systemImage: "checkmark")
+                    } else {
+                        Text(item.title)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: SessionsView.moreChevronGap) {
+                Text(title)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: SessionsView.moreChevronSize, weight: .bold))
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(isActive ? MagpieTheme.accentSoft : MagpieTheme.pill)
+            .foregroundStyle(isActive ? MagpieTheme.accent : MagpieTheme.textSecondary)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(
+                    isActive ? MagpieTheme.accent.opacity(0.3) : MagpieTheme.borderSubtle,
+                    lineWidth: 0.7
+                )
+            )
+            .frame(maxWidth: width)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(String(localized: "更多 Agent"))
+        .accessibilityValue(selected?.title ?? "")
+    }
+
     private func agentChip(_ id: String, _ title: String) -> some View {
         Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                selectedAgent = id
+                model.selectedAgent = id
             }
             MagpieHaptics.light()
         } label: {
             Text(title)
+                .lineLimit(1)
                 .font(.system(size: 11, weight: .semibold))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .background(selectedAgent == id ? MagpieTheme.accentSoft : MagpieTheme.pill)
-                .foregroundStyle(selectedAgent == id ? MagpieTheme.accent : MagpieTheme.textSecondary)
+                .background(model.selectedAgent == id ? MagpieTheme.accentSoft : MagpieTheme.pill)
+                .foregroundStyle(model.selectedAgent == id ? MagpieTheme.accent : MagpieTheme.textSecondary)
                 .clipShape(Capsule())
                 .overlay(
                     Capsule().stroke(
-                        selectedAgent == id ? MagpieTheme.accent.opacity(0.3) : MagpieTheme.borderSubtle,
+                        model.selectedAgent == id ? MagpieTheme.accent.opacity(0.3) : MagpieTheme.borderSubtle,
                         lineWidth: 0.7
                     )
                 )
         }
         .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private var saidSearchSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                MagpieSectionLabel(
-                    title: String(localized: "对话内容匹配"),
-                    detail: viewModel.saidHits.isEmpty ? nil : "\(viewModel.saidHits.count)\(viewModel.saidCut ? "+" : "")"
-                )
-                Spacer()
-                if viewModel.isSearchingSaid {
-                    ProgressView().controlSize(.small)
-                }
-            }
-
-            if !viewModel.saidHits.isEmpty {
-                LazyVStack(spacing: 8) {
-                    ForEach(viewModel.saidHits) { item in
-                        NavigationLink(value: item.asSessionDTO()) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 7) {
-                                    MagpieIconView(icon: item.agent, name: item.agent, size: 18, cornerRadius: 5)
-                                    Text(item.displayTitle)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(MagpieTheme.textPrimary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    if let role = item.hit.role, !role.isEmpty {
-                                        MagpieStatusChip(text: role, color: MagpieTheme.cyan)
-                                    }
-                                }
-
-                                let before = item.hit.before ?? ""
-                                let match = item.hit.match ?? ""
-                                let after = item.hit.after ?? ""
-                                Text("\(Text(before).foregroundStyle(MagpieTheme.textMuted))\(Text(match).foregroundStyle(MagpieTheme.accent).bold())\(Text(after).foregroundStyle(MagpieTheme.textMuted))")
-                                    .font(.caption)
-                                    .lineLimit(3)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .magpieLiquidCard(padding: 11, cornerRadius: 16)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(.ultraThinMaterial)
-                    .frame(width: 72, height: 72)
-                    .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 0.8))
-                    .shadow(color: MagpieTheme.accent.opacity(0.1), radius: 10, y: 4)
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: 28))
-                    .foregroundStyle(MagpieTheme.textMuted)
-            }
-            Text(String(localized: "暂无会话历史"))
-                .font(.headline)
-                .foregroundStyle(MagpieTheme.textPrimary)
-            Text(String(localized: "当有 Agent 通过 magpie 网关发起调用时，历史记录将自动归集在此。"))
-                .font(.subheadline)
-                .foregroundStyle(MagpieTheme.textSecondary)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
     }
 }
 
@@ -414,6 +438,7 @@ private struct SessionCard: View {
                 MagpieIconView(icon: session.agent, name: session.displayAgent, size: 20, cornerRadius: 5)
 
                 Text(session.displayAgent)
+                    .lineLimit(1)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(MagpieTheme.textPrimary)
 
@@ -421,6 +446,9 @@ private struct SessionCard: View {
 
                 if let last = session.lastLocalText {
                     Text(last)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .layoutPriority(1)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(MagpieTheme.textMuted)
                 }
@@ -433,7 +461,7 @@ private struct SessionCard: View {
 
             Divider().background(MagpieTheme.borderSubtle)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 HStack(spacing: 4) {
                     Image(systemName: "number")
                     Text(session.formattedTokens)
@@ -460,6 +488,8 @@ private struct SessionCard: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(MagpieTheme.textMuted)
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
         }
         .magpieLiquidCard(padding: 12, cornerRadius: 18)
     }
@@ -470,8 +500,10 @@ private struct SessionDetailView: View {
     let session: SessionDTO
     @Environment(AppModel.self) private var app
     @Environment(SessionsViewModel.self) private var viewModel
-    @State private var transcript: TranscriptDTO?
-    @State private var isLoadingTranscript = false
+    let client: MagpieAPIClient
+    @State private var detail = SessionTranscriptModel()
+    @State private var attempt = 0
+    private var transcript: TranscriptDTO? { detail.transcript }
     @State private var isExporting = false
     @State private var exportPath: String?
     @State private var carryResult: SessionCarryResultDTO?
@@ -494,7 +526,7 @@ private struct SessionDetailView: View {
                             MagpieStatusChip(text: String(localized: "共 \(turns) 轮"), color: MagpieTheme.cyan)
                         }
                         Spacer()
-                        if isLoadingTranscript {
+                        if detail.loading && transcript == nil {
                             ProgressView().controlSize(.small)
                         }
                     }
@@ -506,17 +538,22 @@ private struct SessionDetailView: View {
                             }
                         }
 
+                        if let error = detail.error {
+                            Text(String(localized: "加载剩余对话失败") + " · " + error)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                         if transcript.cut == true {
                             Button {
-                                loadMoreTranscript()
+                                attempt += 1
                             } label: {
                                 HStack(spacing: 6) {
-                                    if viewModel.isLoadingMoreTranscript {
+                                    if detail.loading {
                                         ProgressView().controlSize(.small)
                                     } else {
                                         Image(systemName: "arrow.down.circle")
                                     }
-                                    Text(String(localized: "加载剩余对话"))
+                                    Text(detail.error == nil ? String(localized: "加载剩余对话") : String(localized: "重试"))
                                 }
                                 .font(.subheadline.weight(.medium))
                                 .frame(maxWidth: .infinity)
@@ -525,9 +562,15 @@ private struct SessionDetailView: View {
                             }
                             .buttonStyle(.plain)
                             .magpieCard(padding: 0)
-                            .disabled(viewModel.isLoadingMoreTranscript)
+                            .disabled(detail.loading)
                         }
-                    } else if !isLoadingTranscript {
+                    } else if let error = detail.error {
+                        Text(String(localized: "加载对话失败") + " · " + error)
+                            .foregroundStyle(.secondary)
+                        Button(String(localized: "重试")) { attempt += 1 }
+                    } else if transcript != nil {
+                        Text(String(localized: "暂无对话内容"))
+                            .foregroundStyle(.secondary)
                         fallbackOverview
                     }
                 }
@@ -638,8 +681,8 @@ private struct SessionDetailView: View {
         } message: {
             Text(actionError ?? "")
         }
-        .task {
-            loadTranscript()
+        .task(id: attempt) {
+            await detail.load(client: client, session: session, more: transcript != nil)
         }
     }
 
@@ -867,23 +910,6 @@ private struct SessionDetailView: View {
         .magpieCard()
     }
 
-    private func loadTranscript() {
-        guard let client = app.client else { return }
-        isLoadingTranscript = true
-        Task {
-            defer { isLoadingTranscript = false }
-            self.transcript = await viewModel.fetchTranscript(client: client, agent: session.agent, id: session.id)
-        }
-    }
-
-    private func loadMoreTranscript() {
-        guard let client = app.client, let transcript else { return }
-        Task {
-            if let merged = await viewModel.loadMoreTranscript(client: client, session: session, current: transcript) {
-                self.transcript = merged
-            }
-        }
-    }
 }
 
 // MARK: - 支持围栏代码块横向滚动的轻量消息渲染器

@@ -123,8 +123,9 @@ struct RoutingView: View {
                     await viewModel.refresh(client: client)
                 }
             }
-            .task(id: scenePhase == .active ? app.activeID : nil) {
-                if scenePhase == .active, let client = app.client {
+            .task(id: scenePhase == .active && app.isConnected && viewModel.selectedDay == nil ? app.sessionID : nil) {
+                guard !Task.isCancelled else { return }
+                if scenePhase == .active, app.isConnected, viewModel.selectedDay == nil, let client = app.client {
                     viewModel.startRealtimeTrace(client: client)
                 } else {
                     viewModel.stopPolling()
@@ -134,7 +135,8 @@ struct RoutingView: View {
                 viewModel.stopPolling()
             }
             .sheet(item: $selectedRoute) { route in
-                RoutingRouteDetailSheet(route: route, isMasked: maskAccounts, currency: app.currency)
+                let latest = viewModel.routes.first { $0.id == route.id && $0.time == route.time } ?? route
+                RoutingRouteDetailSheet(route: latest, isMasked: maskAccounts, currency: app.currency, historical: viewModel.selectedDay != nil)
             }
             .sheet(isPresented: $showingGroupsSheet) {
                 NavigationStack {
@@ -776,6 +778,7 @@ struct RoutingRouteDetailSheet: View {
     let route: GatewayRouteDTO
     var isMasked: Bool = false
     var currency: MagpieCurrency = .usd
+    var historical = false
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var helperVM = RoutingViewModel()
@@ -793,6 +796,10 @@ struct RoutingRouteDetailSheet: View {
 
                     // 核心数据指标矩阵
                     metricsGrid
+
+                    if !(route.tries ?? []).isEmpty || route.isError {
+                        RouteAttemptsCard(route: route, masked: isMasked)
+                    }
 
                     // 网关权衡链路（候选账号与决策顺序）
                     if let order = route.order, !order.isEmpty {
@@ -827,7 +834,7 @@ struct RoutingRouteDetailSheet: View {
 
                     // 错误信息（若有）
                     if let error = route.error, !error.isEmpty {
-                        errorSection(error)
+                        errorSection(isMasked ? (RouteFailure.classify(status: route.status, fail: route.tries?.last?.fail, message: error)?.label ?? "—") : error)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1065,7 +1072,9 @@ struct RoutingRouteDetailSheet: View {
 
                 Spacer()
 
-                if route.isPending {
+                if route.canceled == true {
+                    MagpieStatusChip(text: String(localized: "已取消"), color: MagpieTheme.textMuted)
+                } else if route.isPending {
                     MagpieStatusChip(text: String(localized: "调度中"), color: MagpieTheme.accent)
                 } else if route.isError {
                     MagpieStatusChip(text: RoutingFormat.statusText(route), color: MagpieTheme.red, icon: "xmark")
@@ -1157,8 +1166,9 @@ struct RoutingRouteDetailSheet: View {
             MagpieSectionLabel(title: String(localized: "网关权衡与尝试顺序"), detail: String(localized: "\(order.count) 个候选"))
 
             VStack(spacing: 8) {
-                ForEach(Array(order.enumerated()), id: \.element.id) { index, cand in
-                    let isTarget = (cand.provider == route.provider) || (cand.name == route.provider)
+                let winner = route.winningSeatIndex
+                ForEach(Array(order.enumerated()), id: \.offset) { index, cand in
+                    let isTarget = index == winner
 
                     HStack(spacing: 10) {
                         ZStack {
@@ -1228,16 +1238,20 @@ struct RoutingRouteDetailSheet: View {
                                     .foregroundStyle(MagpieTheme.textMuted)
                             }
 
-                            if let why = cand.why, !why.isEmpty {
+                            if let why = cand.why, !why.isEmpty, !isMasked {
                                 Text(why)
                                     .font(.caption2)
                                     .foregroundStyle(MagpieTheme.textMuted)
                             }
 
+                            if let until = SharedFormatters.parseISOLenient(cand.rest?.string("until")) {
+                                Label { RouteCooldownLabel(until: until, historical: historical) } icon: { Image(systemName: "timer") }
+                                    .font(.caption).foregroundStyle(MagpieTheme.amber)
+                            }
                             if let restReason = cand.restReason {
                                 HStack(spacing: 6) {
-                                    MagpieStatusChip(text: restReason, color: MagpieTheme.amber, icon: "pause.circle")
-                                    if let restKey = cand.restKey, let client = app.client {
+                                    MagpieStatusChip(text: isMasked ? String(localized: "冷却中") : restReason, color: MagpieTheme.amber, icon: "pause.circle")
+                                    if !historical, let restKey = cand.restKey, let client = app.client {
                                         Button {
                                             Task {
                                                 _ = await helperVM.unrest(client: client, key: restKey)

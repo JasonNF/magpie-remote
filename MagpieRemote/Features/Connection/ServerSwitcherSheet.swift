@@ -124,7 +124,7 @@ struct ServerSwitcherSheet: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MagpieTheme.textPrimary)
                     if active {
-                        MagpieStatusChip(text: String(localized: "已连接"), color: MagpieTheme.green)
+                        MagpieStatusChip(text: app.connectivity.title, color: app.isConnected ? MagpieTheme.green : MagpieTheme.amber)
                     }
                 }
                 Text(connection.urlString)
@@ -137,7 +137,7 @@ struct ServerSwitcherSheet: View {
 
             if active {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(MagpieTheme.green)
+                    .foregroundStyle(app.isConnected ? MagpieTheme.green : MagpieTheme.amber)
             } else if switchingID == connection.id {
                 ProgressView().controlSize(.small)
             } else {
@@ -160,6 +160,7 @@ struct ServerSwitcherSheet: View {
                 urlString: connection.urlString
             )
             switchingID = nil
+            guard app.activeID == connection.id else { return }
             if app.isConnected {
                 dismiss()
             } else {

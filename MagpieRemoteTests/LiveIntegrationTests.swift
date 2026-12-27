@@ -21,7 +21,7 @@ final class LiveIntegrationTests: XCTestCase {
         let providers = try await client.send(.get("/api/providers"), as: ProvidersResponseDTO.self)
         let groups = try await client.send(.get("/api/groups"), as: GroupsResponseDTO.self)
         let quotas = try await client.send(.get("/api/usage/quotas"), as: [QuotaItemDTO].self, timeout: 60)
-        let sessions = try await client.send(.get("/api/sessions"), as: SessionsResponseDTO.self, timeout: 60)
+        let sessions = try await client.send(.get("/api/sessions"), as: SessionsResponseDTO.self, timeout: MagpieAPIClient.sessionListTimeout)
         let trace = try await client.send(.get("/api/gateway/trace?after=0"), as: GatewayTraceDTO.self)
         XCTAssertEqual(Set(sessions.sessions.map(\.listID)).count, sessions.sessions.count)
         for group in groups.groups {

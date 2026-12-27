@@ -22,6 +22,8 @@ struct AgentsView: View {
     @AppStorage("magpie_hide_unwired_agents") private var hideUnwired = false
     @State private var navPath = NavigationPath()
     @State private var didPushInitialAgent = false
+    @State private var visibleAgentID: String?
+    @ScaledMetric(relativeTo: .body) private var agentColumnWidth: CGFloat = 386
 
     private var agents: [AgentDTO] { app.state?.agents ?? [] }
     private var visibleAgents: [AgentDTO] { hideUnwired ? agents.filter { $0.wired == true } : agents }
@@ -71,7 +73,7 @@ struct AgentsView: View {
                         emptyState
                     } else {
                         MagpieGlassGroup(spacing: 12) {
-                            LazyVStack(spacing: 12) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: max(386, agentColumnWidth)), spacing: 12, alignment: .top)], spacing: 12) {
                                 ForEach(visibleAgents) { agent in
                                     NavigationLink(value: AgentRoute(id: agent.id)) {
                                         AgentCard(
@@ -104,6 +106,7 @@ struct AgentsView: View {
                                     .transition(.magpieContent)
                                 }
                             }
+                            .scrollTargetLayout()
                         }
                         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: visibleAgents.map(\.id))
 
@@ -138,6 +141,7 @@ struct AgentsView: View {
                 .padding(.bottom, 28)
                 .magpieReadableContent()
             }
+            .scrollPosition(id: $visibleAgentID, anchor: .top)
             .magpiePageBackground()
             .navigationTitle(String(localized: "Agents"))
             .navigationBarTitleDisplayMode(.large)
@@ -774,6 +778,68 @@ private struct AgentCard: View {
     var onDisconnectOffline: () -> Void
     var onAddClaudeFolder: (() -> Void)? = nil
 
+    private var agentTitle: some View {
+        Text(agent.name)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(MagpieTheme.textPrimary)
+            .lineLimit(2)
+    }
+
+    private var agentBadges: some View {
+        HStack(spacing: 4) {
+            if agent.wired == true {
+                HStack(spacing: 4) {
+                    MagpiePulseDot(color: MagpieTheme.green)
+                    Text(String(localized: "已接入"))
+                }
+                .font(.system(size: 10, weight: .bold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(MagpieTheme.greenSoft)
+                .foregroundStyle(MagpieTheme.green)
+                .clipShape(Capsule())
+            } else if let source = agent.source, !source.isEmpty {
+                Text(source)
+                    .font(.system(size: 10))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(MagpieTheme.pill)
+                    .foregroundStyle(MagpieTheme.textMuted)
+                    .clipShape(Capsule())
+            }
+
+            if agent.failover == true {
+                Text(String(localized: "故障转移"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(MagpieTheme.cyan.opacity(0.13))
+                    .foregroundStyle(MagpieTheme.cyan)
+                    .clipShape(Capsule())
+            }
+            if agent.appOut != nil {
+                Text(String(localized: "额度用尽"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(MagpieTheme.amberSoft)
+                    .foregroundStyle(MagpieTheme.amber)
+                    .clipShape(Capsule())
+            }
+            if agent.joined == true {
+                Text(String(localized: "自带模型"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(MagpieTheme.greenSoft)
+                    .foregroundStyle(MagpieTheme.green)
+                    .clipShape(Capsule())
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+    }
+
     private var primaryModel: String {
         agent.fields.first { $0.key == "model" }?.value ?? ""
     }
@@ -784,63 +850,14 @@ private struct AgentCard: View {
                 MagpieIconView(icon: agent.icon, name: agent.name, size: 36, cornerRadius: 8)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(agent.name)
-                            .font(.system(size: 16, weight: .semibold, design: .default))
-                            .foregroundStyle(MagpieTheme.textPrimary)
-
-                        if agent.wired == true {
-                            HStack(spacing: 4) {
-                                MagpiePulseDot(color: MagpieTheme.green)
-                                Text(String(localized: "已接入"))
-                            }
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(MagpieTheme.greenSoft)
-                            .foregroundStyle(MagpieTheme.green)
-                            .clipShape(Capsule())
-                        } else if let source = agent.source, !source.isEmpty {
-                            Text(source)
-                                .font(.system(size: 10))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(MagpieTheme.pill)
-                                .foregroundStyle(MagpieTheme.textMuted)
-                                .clipShape(Capsule())
-                        }
-
-                        if agent.failover == true {
-                            Text(String(localized: "故障转移"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(MagpieTheme.cyan.opacity(0.13))
-                                .foregroundStyle(MagpieTheme.cyan)
-                                .clipShape(Capsule())
-                        }
-                        if agent.appOut != nil {
-                            Text(String(localized: "额度用尽"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(MagpieTheme.amberSoft)
-                                .foregroundStyle(MagpieTheme.amber)
-                                .clipShape(Capsule())
-                        }
-                        if agent.joined == true {
-                            Text(String(localized: "自带模型"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(MagpieTheme.greenSoft)
-                                .foregroundStyle(MagpieTheme.green)
-                                .clipShape(Capsule())
-                        }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { agentTitle; agentBadges }.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 4) { agentTitle; agentBadges }
                     }
 
                     if let path = agent.path {
                         Text(path)
+                            .truncationMode(.middle)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(MagpieTheme.textMuted)
                             .lineLimit(1)
@@ -857,8 +874,11 @@ private struct AgentCard: View {
                     Image(systemName: agent.wired == true ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 20))
                         .foregroundStyle(agent.wired == true ? MagpieTheme.green : MagpieTheme.textMuted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(agent.wired == true ? String(localized: "断开接入") : String(localized: "接入"))
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))

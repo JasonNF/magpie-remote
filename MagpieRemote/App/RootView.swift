@@ -3,6 +3,7 @@ import SwiftData
 
 /// 根视图：未连接时管理连接，已连接时进入主界面。
 struct RootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(AppModel.self) private var app
     @Environment(\.modelContext) private var context
     @State private var devConnectAttempted = false
@@ -15,15 +16,21 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if app.isConnected {
+            if app.hasSnapshot {
                 MainTabView()
+                    .id(app.sessionID)
+                    .safeAreaInset(edge: .top, spacing: 0) { ConnectionStatusBar() }
                     .transition(.magpieContent)
             } else {
                 ConnectionListView()
                     .transition(.magpieContent)
             }
         }
-        .animation(.spring(response: 0.4, dampingFraction: 0.88), value: app.isConnected)
+        .animation(.spring(response: 0.4, dampingFraction: 0.88), value: app.hasSnapshot)
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            guard !Self.isRunningUnitTests else { return }
+            app.setForeground(phase == .active)
+        }
         .task {
             guard !Self.isRunningUnitTests else { return }
             await devConnectIfNeeded()
@@ -49,7 +56,7 @@ struct RootView: View {
         }
         #if DEBUG
         .fullScreenCover(isPresented: Binding(
-            get: { (app.isConnected || devPreview == "whats-new") && devPreview != nil },
+            get: { (app.hasSnapshot || devPreview == "whats-new") && devPreview != nil },
             set: { if !$0 { devPreview = nil } }
         )) {
             DevPreviewHost(kind: devPreview ?? "")
@@ -91,7 +98,7 @@ struct RootView: View {
             return
         }
 
-        if let target = connections.first(where: { (KeychainStore.read(for: $0.id.uuidString)?.isEmpty == false) }), !app.isConnected {
+        if let target = connections.first(where: { (KeychainStore.read(for: $0.id.uuidString)?.isEmpty == false) }), app.phase == .idle, app.activeID == nil {
             await app.activate(id: target.id, name: target.name, urlString: target.urlString)
         }
         #endif

@@ -1,5 +1,24 @@
 import SwiftUI
 
+enum GroupRuleInput: LocalizedError {
+    case invalid, expectedArray
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid: String(localized: "规则不是合法的 JSON。")
+        case .expectedArray: String(localized: "规则需要是一个 JSON 数组。")
+        }
+    }
+
+    static func parse(_ raw: String) throws -> JSONValue? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        guard let parsed = JSONValue.parse(text) else { throw Self.invalid }
+        guard case .array = parsed else { throw Self.expectedArray }
+        return parsed
+    }
+}
+
 /// 新建 / 编辑路由组：对齐官方 Routing 页的组编辑面板。
 /// 支持策略、亲和性、成员排序、模型选择与「仅经路由组使用」。
 struct GroupEditView: View {
@@ -36,7 +55,21 @@ struct GroupEditView: View {
     @State private var noRerouteDraft = false
     @State private var planPreview: GroupPlanDTO?
     @State private var isLoadingPlan = false
-    @State private var planTask: Task<Void, Never>?
+    @State private var previewFailed = false
+    @State private var retryNumber = 0
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct PreviewInput: Equatable {
+        let connection: UUID?
+        let draft: GroupDraft
+        let rules: String
+        let retryNumber: Int
+    }
+
+    private var previewInput: PreviewInput? {
+        guard primed, showingAdvanced, scenePhase == .active else { return nil }
+        return PreviewInput(connection: app.activeID, draft: buildCurrentDraft(), rules: rulesDraft, retryNumber: retryNumber)
+    }
     @State private var showingAdvanced = false
     @State private var rulesError: String?
 
@@ -145,26 +178,8 @@ struct GroupEditView: View {
             }
             .task { primeIfNeeded() }
             .onAppear { primeIfNeeded() }
-            .onChange(of: showingAdvanced) { _, open in
-                if open { schedulePlanPreview() }
-            }
-            .onChange(of: routingDraft) { _, _ in
-                if showingAdvanced { schedulePlanPreview() }
-            }
-            .onChange(of: ruleOnlyDraft) { _, _ in
-                if showingAdvanced { schedulePlanPreview() }
-            }
-            .onChange(of: members) { _, _ in
-                if showingAdvanced { schedulePlanPreview() }
-            }
-            .onChange(of: affinityDraft) { _, _ in
-                if showingAdvanced { schedulePlanPreview() }
-            }
-            .onChange(of: sinkDraft) { _, _ in
-                if showingAdvanced { schedulePlanPreview() }
-            }
-            .onChange(of: speedDraft) { _, _ in
-                if showingAdvanced { schedulePlanPreview() }
+            .task(id: previewInput) { [input = previewInput] in
+                await refreshPlan(input)
             }
         }
     }
@@ -522,7 +537,12 @@ struct GroupEditView: View {
                 }
 
                 Divider().background(MagpieTheme.borderSubtle)
-                GroupPlanPreviewBlock(plan: planPreview, isLoading: isLoadingPlan)
+                if previewFailed {
+                    Button(String(localized: "预览失败，点按重试")) { retryNumber += 1 }
+                        .frame(minHeight: 44)
+                } else if rulesError == nil {
+                    GroupPlanPreviewBlock(plan: planPreview, isLoading: isLoadingPlan)
+                }
             }
             .padding(.top, 10)
         } label: {
@@ -920,23 +940,34 @@ struct GroupEditView: View {
             classifyPrompt: classifyPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil
                 : classifyPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-            rules: JSONValue.parse(rulesDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+            rules: nil
         )
     }
 
-    private func schedulePlanPreview() {
-        planTask?.cancel()
-        guard let client = app.client else { return }
-        planTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            isLoadingPlan = true
-            let req = GroupSaveRequest.saving(draft: buildCurrentDraft(), editing: editing, from: fromID)
-            let res = await viewModel.planGroup(client: client, request: req)
-            guard !Task.isCancelled else { return }
-            planPreview = res
+    private func refreshPlan(_ input: PreviewInput?) async {
+        guard !Task.isCancelled else { return }
+        planPreview = nil
+        previewFailed = false
+        isLoadingPlan = false
+        guard let input, let client = app.client else { return }
+        isLoadingPlan = true
+        do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+        guard !Task.isCancelled, input == previewInput else { return }
+        var draft = input.draft
+        do {
+            draft.rules = try GroupRuleInput.parse(input.rules)
+            rulesError = nil
+        } catch {
+            rulesError = error.localizedDescription
             isLoadingPlan = false
+            return
         }
+        let request = GroupSaveRequest.saving(draft: draft, editing: editing, from: fromID)
+        let result = await viewModel.planGroup(client: client, request: request)
+        guard !Task.isCancelled, input == previewInput, app.client === client else { return }
+        planPreview = result
+        previewFailed = result == nil
+        isLoadingPlan = false
     }
 
     private func insertPauseAmountRule() {
@@ -971,49 +1002,16 @@ struct GroupEditView: View {
         saveError = nil
         rulesError = nil
 
-        var rulesValue: JSONValue?
-        let rulesText = rulesDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !rulesText.isEmpty {
-            guard let parsed = JSONValue.parse(rulesText) else {
-                rulesError = String(localized: "规则不是合法的 JSON。")
-                showingAdvanced = true
-                return
-            }
-            if case .array = parsed {
-                rulesValue = parsed
-            } else {
-                rulesError = String(localized: "规则需要是一个 JSON 数组。")
-                showingAdvanced = true
-                return
-            }
+        var draft = buildCurrentDraft()
+        draft.id = slugifiedID
+        do {
+            draft.rules = try GroupRuleInput.parse(rulesDraft)
+        } catch {
+            rulesError = error.localizedDescription
+            showingAdvanced = true
+            return
         }
-
         isSaving = true
-        let trimmedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let classifier = classifierDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredStandard = standardDraft.filter { members.contains($0) }
-        let draft = GroupDraft(
-            id: slugifiedID,
-            name: trimmedName,
-            listedAs: editing?.isAuto == true ? "" : listedAsDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-            members: members,
-            routing: routingDraft,
-            affinity: affinityDraft,
-            unlists: unlistedDraft,
-            sink: sinkDraft,
-            speed: speedDraft,
-            standard: filteredStandard.isEmpty ? nil : filteredStandard,
-            ruleOnly: ruleOnlyDraft.isEmpty && editing?.ruleOnly == nil ? nil : members.filter { ruleOnlyDraft.contains($0) },
-            noReroute: affinityDraft == "strict" ? noRerouteDraft : false,
-            keys: editing?.keys,
-            accounts: editing?.accounts,
-            classifier: classifier.isEmpty ? nil : classifier,
-            classifierMore: classifierMoreDraft.isEmpty ? nil : classifierMoreDraft,
-            classifyPrompt: classifyPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? nil
-                : classifyPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-            rules: rulesValue
-        )
         Task {
             let ok = await viewModel.save(client: client, draft: draft, editing: editing, from: fromID)
             isSaving = false

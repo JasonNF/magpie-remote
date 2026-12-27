@@ -436,6 +436,21 @@ enum WhatsNewCatalog {
                 ]
             ),
             WhatsNewRelease(
+                version: "0.2.1 (7)",
+                releaseNotesURL: URL(string: "https://github.com/JasonNF/magpie-remote/commits/main/")!,
+                features: [
+                    WhatsNewFeature(id: "0217-credits", symbolName: "chart.bar.fill", accentColor: .green,
+                        title: String(localized: "WorkBuddy 积分总览"),
+                        summary: String(localized: "分开查看两个平台的可用积分、七日消耗与最近到期批次。记录不齐时标明统计范围。")),
+                    WhatsNewFeature(id: "0217-connection", symbolName: "wifi", accentColor: .blue,
+                        title: String(localized: "连接与会话"),
+                        summary: String(localized: "短暂断网时保留已加载的内容。切换搜索词后清除旧结果，会话详情加载失败可重试。")),
+                    WhatsNewFeature(id: "0217-routing", symbolName: "arrow.triangle.branch", accentColor: .purple,
+                        title: String(localized: "路由诊断"),
+                        summary: String(localized: "按实际尝试顺序查看每次请求的耗时和结果。打开历史归档时暂停实时轮询。"))
+                ]
+            ),
+            WhatsNewRelease(
                 version: "0.2.1 (6)",
                 releaseNotesURL: URL(string: "https://github.com/JasonNF/magpie-remote/commits/main/")!,
                 features: [

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Network
 
 /// 全局应用状态：当前连接、API 客户端、主数据 state。经 `.environment()` 注入。
 @Observable
@@ -22,14 +23,19 @@ final class AppModel {
 
     private let defaults: UserDefaults
     private let lastActiveIDKey = "magpie_last_active_connection_id"
-    private let lastFXRateKey = "magpie_last_valid_fx_rate"
+    enum Connectivity { case online, reconnecting, offline }
+    private(set) var connectivity: Connectivity = .offline
+    private(set) var lastSync: Date?
+    private(set) var sessionID = UUID()
+    @ObservationIgnored private var revision = UUID()
+    @ObservationIgnored private var monitor: NWPathMonitor?
+    @ObservationIgnored private var recovery: Task<Void, Never>?
+    @ObservationIgnored private var retrySeconds = 2
+    @ObservationIgnored private var pathAvailable: Bool?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let saved = defaults.double(forKey: lastFXRateKey)
-        if saved > 0, saved.isFinite {
-            self.cachedFXRate = saved
-        }
+        defaults.removeObject(forKey: "magpie_last_valid_fx_rate")
     }
 
     private func positiveRate(_ value: Double?) -> Double? {
@@ -40,7 +46,6 @@ final class AppModel {
     private func recordFXRateIfValid(_ value: Double?) {
         guard let valid = positiveRate(value) else { return }
         cachedFXRate = valid
-        defaults.set(valid, forKey: lastFXRateKey)
     }
 
     /// 当前全局生效的计价货币与汇率配置（驱动所有视图的金额与符号响应式刷新）。
@@ -66,11 +71,16 @@ final class AppModel {
         }
     }
 
-    var isConnected: Bool { activeID != nil && phase == .loaded }
+    var hasSnapshot: Bool { activeID != nil && state != nil }
+    var isConnected: Bool { hasSnapshot && connectivity == .online }
 
     /// 激活一个连接：从 Keychain 取 Key → 登录 → 拉取 state。
     func activate(id: UUID, name: String, urlString: String) async {
-        guard let url = URL(string: urlString), url.scheme != nil else {
+        resetSession()
+        activeID = id
+        activeName = name
+        guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), url.host != nil else {
             phase = .error
             errorMessage = APIError.invalidURL.errorDescription
             return
@@ -80,8 +90,6 @@ final class AppModel {
             errorMessage = String(localized: "缺少 Web Key，请编辑该连接。")
             return
         }
-        activeID = id
-        activeName = name
         activeURL = url
 
         var tlsMaterial: ClientTLSMaterial?
@@ -96,44 +104,134 @@ final class AppModel {
         }
 
         let client = MagpieAPIClient(baseURL: url, key: key, tlsMaterial: tlsMaterial)
+        await start(client)
+    }
+
+    func activate(id: UUID, name: String, client: MagpieAPIClient) async {
+        resetSession()
+        activeID = id
+        activeName = name
+        activeURL = client.baseURL
+        await start(client)
+    }
+
+    private func start(_ client: MagpieAPIClient) async {
         self.client = client
+        client.observeLoss { [weak self, weak client] in
+            Task { @MainActor in
+                guard let self, let client, self.client === client, client.isOffline,
+                      self.connectivity == .online else { return }
+                self.lostConnection()
+            }
+        }
         phase = .loading
-        errorMessage = nil
+        await refresh()
+    }
+
+    func refresh() async {
+        guard let client else { return }
+        let token = UUID()
+        revision = token
+        let initial = state == nil
+        if connectivity != .online {
+            connectivity = .reconnecting
+            client.setOffline(true)
+        }
+        isRefreshing = true
+        defer {
+            if revision == token {
+                isRefreshing = false
+                scheduleRecovery()
+            }
+        }
         do {
-            try await client.signIn()
-            let loadedState = try await client.send(.get("/api/state"), as: StateDTO.self)
-            apply(loadedState)
-            await hydrateFXFromSettingsIfNeeded(client: client)
-            lastActiveID = id
-            MagpieHaptics.success()
-        } catch where APIError.isCancellation(error) {
-            // 连接被取消（切换连接、页面关闭）：回到空闲，不报错也不震动
-            if self.client === client { phase = .idle }
+            let loaded = try await client.fetchState(login: initial)
+            guard revision == token, self.client === client else { return }
+            try Task.checkCancellation()
+            client.setOffline(false)
+            connectivity = .online
+            retrySeconds = 2
+            errorMessage = nil
+            apply(loaded)
+            if initial {
+                lastActiveID = activeID
+                MagpieHaptics.success()
+            }
+            await hydrateFXFromSettingsIfNeeded(client: client, token: token)
         } catch {
-            phase = .error
+            guard revision == token, self.client === client else { return }
+            if APIError.isCancellation(error) {
+                if connectivity == .reconnecting { connectivity = .offline }
+                if initial { phase = .idle }
+                return
+            }
             errorMessage = APIError.message(for: error)
-            MagpieHaptics.error()
+            if initial {
+                phase = .error
+                MagpieHaptics.error()
+            }
+            client.setOffline(true)
+            connectivity = .offline
         }
     }
 
-    /// 重新拉取 state（下拉刷新 / 写操作后）。
-    func refresh() async {
+    private func lostConnection() {
         guard let client else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        do {
-            let loadedState = try await client.send(.get("/api/state"), as: StateDTO.self)
-            apply(loadedState)
-            await hydrateFXFromSettingsIfNeeded(client: client)
-            errorMessage = nil
-        } catch {
-            errorMessage = APIError.message(for: error)
+        revision = UUID()
+        isRefreshing = false
+        client.setOffline(true)
+        connectivity = .offline
+        if state == nil { phase = .error }
+        errorMessage = APIError.offline.errorDescription
+        scheduleRecovery()
+    }
+
+    func setForeground(_ active: Bool) {
+        guard active != (monitor != nil) else { return }
+        recovery?.cancel()
+        recovery = nil
+        monitor?.cancel()
+        monitor = nil
+        pathAvailable = nil
+        guard active else {
+            if connectivity == .reconnecting { connectivity = .offline }
+            return
+        }
+        let source = NWPathMonitor()
+        monitor = source
+        source.pathUpdateHandler = { [weak self, weak source] path in
+            let available = path.status != .unsatisfied
+            Task { @MainActor in
+                guard let self, let source, self.monitor === source else { return }
+                self.pathAvailable = available
+                if available {
+                    self.retrySeconds = 2
+                    if !self.isRefreshing { self.scheduleRecovery(immediate: true) }
+                } else {
+                    self.lostConnection()
+                }
+            }
+        }
+        source.start(queue: DispatchQueue(label: "magpie.connection.path"))
+    }
+
+    private func scheduleRecovery(immediate: Bool = false) {
+        recovery?.cancel()
+        guard monitor != nil, pathAvailable != false, client != nil else { return }
+        guard immediate || !isConnected else { return }
+        let delay = immediate ? 0 : retrySeconds
+        if !immediate && !isConnected { retrySeconds = min(60, retrySeconds * 2) }
+        recovery = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, let self, !self.isRefreshing else { return }
+            await self.refresh()
         }
     }
 
     /// 应用一次写操作返回的最新 state。
     func apply(_ newState: StateDTO) {
         recordFXRateIfValid(newState.fx?.rate ?? newState.settings?.fx?.rate)
+        lastSync = Date()
         state = newState
         phase = .loaded
     }
@@ -168,18 +266,29 @@ final class AppModel {
     }
 
     /// 当计价货币为 `cny` 但 `/api/state` 暂未携带有效 `fx.rate` 时，主动从 `/api/settings` 补齐汇率。
-    private func hydrateFXFromSettingsIfNeeded(client: MagpieAPIClient) async {
+    private func hydrateFXFromSettingsIfNeeded(client: MagpieAPIClient, token: UUID) async {
         let code = state?.settings?.currency?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard code == "cny",
               positiveRate(state?.fx?.rate) == nil,
               positiveRate(state?.settings?.fx?.rate) == nil
         else { return }
-        if let settings = try? await client.send(.get("/api/settings"), as: SettingsDTO.self) {
+        if let settings = try? await client.send(.get("/api/settings"), as: SettingsDTO.self),
+           self.client === client, revision == token, !Task.isCancelled, !client.isOffline {
             syncSettings(settings)
         }
     }
 
-    func disconnect() {
+    private func resetSession() {
+        recovery?.cancel()
+        recovery = nil
+        retrySeconds = 2
+        sessionID = UUID()
+        revision = UUID()
+        client?.invalidate()
+        cachedFXRate = nil
+        lastSync = nil
+        isRefreshing = false
+        connectivity = .offline
         activeID = nil
         activeName = ""
         activeURL = nil
@@ -187,6 +296,10 @@ final class AppModel {
         state = nil
         phase = .idle
         errorMessage = nil
+    }
+
+    func disconnect() {
+        resetSession()
         lastActiveID = nil
     }
 }

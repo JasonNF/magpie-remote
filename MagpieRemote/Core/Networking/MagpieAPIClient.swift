@@ -1,10 +1,51 @@
 import Foundation
+import Synchronization
 
 /// 单个 magpie 连接的 API 客户端。
 ///
 /// 鉴权：用 Web Key 走 `GET /?k=` 换取 Cookie `magpie_web_<port>`；
-/// 遇 401 自动重新登录并重试。原生客户端配置标准 User-Agent 以通过 Cloudflare 反代防护。
+/// 只对读取请求在 401 后自动重新登录并重试。原生客户端配置标准 User-Agent 以通过 Cloudflare 反代防护。
 final class MagpieAPIClient: Sendable {
+    typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    private struct Access {
+        var invalid = false
+        var offline = false
+        var epoch = 0
+        var snapshots: [URL: Data] = [:]
+        var onLoss: (@Sendable () -> Void)?
+    }
+    private let access = Mutex(Access())
+    private let quotas = QuotaRequests()
+    private let sessionLists = QuotaRequests()
+    static let sessionListTimeout: TimeInterval = 120
+    private let transport: Transport?
+    private let cookies: HTTPCookieStorage?
+    var quotaWaiterCount: Int { get async { await quotas.count } }
+    var isOffline: Bool { access.withLock { $0.offline } }
+
+    func observeLoss(_ action: @escaping @Sendable () -> Void) {
+        access.withLock { $0.onLoss = action }
+    }
+
+    func setOffline(_ value: Bool) {
+        access.withLock {
+            guard !$0.invalid, $0.offline != value else { return }
+            $0.offline = value
+            $0.epoch += 1
+        }
+    }
+
+    func invalidate() {
+        access.withLock {
+            $0.invalid = true
+            $0.snapshots.removeAll()
+            $0.onLoss = nil
+        }
+        session.invalidateAndCancel()
+    }
+
+    deinit { session.invalidateAndCancel() }
+
     let baseURL: URL
     private let key: String
     private let session: URLSession
@@ -12,11 +53,15 @@ final class MagpieAPIClient: Sendable {
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 MagpieRemote/1.0"
 
     /// `tlsMaterial` 非空时，会话用专用 delegate 出示客户端证书并以 CA 校验服务端。
-    init(baseURL: URL, key: String, tlsMaterial: ClientTLSMaterial? = nil) {
+    init(baseURL: URL, key: String, tlsMaterial: ClientTLSMaterial? = nil, transport: Transport? = nil) {
         self.baseURL = baseURL
         self.key = key
-        let config = URLSessionConfiguration.default
-        config.httpCookieStorage = HTTPCookieStorage.shared
+        self.transport = transport
+        let config = URLSessionConfiguration.ephemeral
+        self.cookies = config.httpCookieStorage
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = true
         config.httpCookieAcceptPolicy = .always
         config.timeoutIntervalForRequest = 30
@@ -34,6 +79,10 @@ final class MagpieAPIClient: Sendable {
 
     /// 用 Web Key 登录：`GET /?k=<key>` → 服务器种 Cookie 并重定向到主页。
     func signIn() async throws {
+        try await signIn(probe: false)
+    }
+
+    private func signIn(probe: Bool) async throws {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         components?.path = "/"
         components?.queryItems = [URLQueryItem(name: "k", value: key)]
@@ -44,11 +93,11 @@ final class MagpieAPIClient: Sendable {
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
 
-        let (_, response) = try await perform(request)
+        let (_, response) = try await perform(request, probe: probe)
         guard let http = response as? HTTPURLResponse else { throw APIError.invalidURL }
 
         // 提取并保存所有 Set-Cookie
-        Self.saveCookies(from: http, for: baseURL)
+        saveCookies(from: http, for: baseURL)
 
         if http.statusCode == 401 { throw APIError.unauthorized }
         guard (200...399).contains(http.statusCode) else {
@@ -58,7 +107,7 @@ final class MagpieAPIClient: Sendable {
 
     /// 当前是否已持有登录 Cookie。
     var hasCookie: Bool {
-        let cookies = HTTPCookieStorage.shared.cookies(for: baseURL) ?? []
+        let cookies = self.cookies?.cookies(for: baseURL) ?? []
         return cookies.contains { $0.name.hasPrefix("magpie_web_") }
     }
 
@@ -70,9 +119,6 @@ final class MagpieAPIClient: Sendable {
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
-            #if DEBUG
-            print("[MagpieAPIClient] 解码 \(T.self) 失败: \(error)")
-            #endif
             throw APIError.from(decodingError: error)
         }
     }
@@ -83,41 +129,99 @@ final class MagpieAPIClient: Sendable {
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
-            #if DEBUG
-            print("[MagpieAPIClient] 解码 \(T.self) 失败: \(error)")
-            #endif
             throw APIError.from(decodingError: error)
         }
     }
 
-    /// 发送请求并返回原始数据；遇 401 自动重登一次。
     func sendData(_ endpoint: Endpoint) async throws -> Data {
-        do {
-            return try await performAuthorized(endpoint, timeout: nil)
-        } catch let error as APIError where error == .unauthorized {
-            try await signIn()
-            return try await performAuthorized(endpoint, timeout: nil)
-        }
+        try await load(endpoint, timeout: nil)
     }
 
-    /// 长耗时请求（安装/更新插件、首次下载 Bun 等）。
-    /// 单独指定请求超时，避免默认 30 秒提前放弃，而服务器仍在继续执行。
     func sendData(_ endpoint: Endpoint, timeout: TimeInterval) async throws -> Data {
+        try await load(endpoint, timeout: timeout)
+    }
+
+    /// Recovery must always reach the server, even when a snapshot exists.
+    func fetchState(login: Bool) async throws -> StateDTO {
+        if login { try await signIn(probe: true) }
+        let endpoint = Endpoint.get("/api/state")
+        let data = try await authorized(endpoint, timeout: 60, probe: true)
+        let decoded: StateDTO
+        do { decoded = try decoder.decode(StateDTO.self, from: data) }
+        catch { throw APIError.from(decodingError: error) }
+        if let url = try makeRequest(endpoint, timeout: nil).url {
+            try access.withLock { state in
+                guard !state.invalid, !Task.isCancelled else { throw APIError.cancelled }
+                state.snapshots[url] = data
+            }
+        }
+        return decoded
+    }
+
+    private static let snapshotPaths: Set<String> = [
+        "/api/state", "/api/providers", "/api/groups", "/api/usage", "/api/usage/quotas",
+        "/api/usage/requests", "/api/usage/heatmap", "/api/sessions", "/api/sessions/transcript",
+        "/api/gateway/history", "/api/usage/spendcaps"
+    ]
+
+    private func load(_ endpoint: Endpoint, timeout: TimeInterval?) async throws -> Data {
+        guard let url = try makeRequest(endpoint, timeout: timeout).url else { throw APIError.invalidURL }
+        // 实时增量、流量采样和登录状态不能重放缓存。快照只覆盖明确的只读页面。
+        let read = endpoint.method == .get && endpoint.body == nil && Self.snapshotPaths.contains(endpoint.path)
+        let epoch = try access.withLock { state in
+            guard !state.invalid, !Task.isCancelled else { throw APIError.cancelled }
+            return state.epoch
+        }
+        if isOffline {
+            guard read, let cached = access.withLock({ $0.snapshots[url] }) else { throw APIError.offline }
+            return cached
+        }
+        let operation: @Sendable () async throws -> Data = { [self] in
+            try await authorized(endpoint, timeout: timeout, probe: false, epoch: epoch)
+        }
         do {
-            return try await performAuthorized(endpoint, timeout: timeout)
-        } catch let error as APIError where error == .unauthorized {
-            try await signIn()
-            return try await performAuthorized(endpoint, timeout: timeout)
+            let data: Data
+            if read && endpoint.path == "/api/usage/quotas" && endpoint.query.isEmpty {
+                data = try await quotas.value(operation)
+            } else if read && endpoint.path == "/api/sessions" && endpoint.query.isEmpty {
+                data = try await sessionLists.value(operation)
+            } else {
+                data = try await operation()
+            }
+            return try access.withLock { state in
+                guard !state.invalid, state.epoch == epoch, !Task.isCancelled else { throw APIError.cancelled }
+                if read && data.count <= 4_194_304 {
+                    state.snapshots.removeValue(forKey: url)
+                    while (state.snapshots.count >= 32 || state.snapshots.values.reduce(data.count, { $0 + $1.count }) > 16 * 1024 * 1024), let key = state.snapshots.keys.first {
+                        state.snapshots.removeValue(forKey: key)
+                    }
+                    state.snapshots[url] = data
+                }
+                return data
+            }
+        } catch {
+            if Task.isCancelled { throw APIError.cancelled }
+            if read, isOffline, let cached = access.withLock({ $0.snapshots[url] }) { return cached }
+            throw error
         }
     }
 
-    private func performAuthorized(_ endpoint: Endpoint, timeout: TimeInterval?) async throws -> Data {
+    private func authorized(_ endpoint: Endpoint, timeout: TimeInterval?, probe: Bool, epoch: Int? = nil) async throws -> Data {
+        do {
+            return try await performAuthorized(endpoint, timeout: timeout, probe: probe, epoch: epoch)
+        } catch APIError.unauthorized where endpoint.method == .get {
+            try await signIn(probe: probe)
+            return try await performAuthorized(endpoint, timeout: timeout, probe: probe, epoch: epoch)
+        }
+    }
+
+    private func performAuthorized(_ endpoint: Endpoint, timeout: TimeInterval?, probe: Bool, epoch: Int?) async throws -> Data {
         let request = try makeRequest(endpoint, timeout: timeout)
-        let (data, response) = try await perform(request)
+        let (data, response) = try await perform(request, probe: probe, epoch: epoch)
         guard let http = response as? HTTPURLResponse else { throw APIError.invalidURL }
 
         // 保存响应中返回的 Cookie
-        Self.saveCookies(from: http, for: baseURL)
+        saveCookies(from: http, for: baseURL)
 
         switch http.statusCode {
         case 200...299:
@@ -150,7 +254,7 @@ final class MagpieAPIClient: Sendable {
             request.setValue(endpoint.contentType, forHTTPHeaderField: "Content-Type")
         }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
+        if let cookies = self.cookies?.cookies(for: url), !cookies.isEmpty {
             let headerDict = HTTPCookie.requestHeaderFields(with: cookies)
             for (field, value) in headerDict {
                 request.setValue(value, forHTTPHeaderField: field)
@@ -159,19 +263,42 @@ final class MagpieAPIClient: Sendable {
         return request
     }
 
-    private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    private func perform(_ request: URLRequest, probe: Bool, epoch: Int? = nil) async throws -> (Data, URLResponse) {
+        let started = try access.withLock { state in
+            guard !state.invalid, !Task.isCancelled else { throw APIError.cancelled }
+            guard probe || (!state.offline && (epoch == nil || epoch == state.epoch)) else { throw APIError.offline }
+            return state.epoch
+        }
         do {
-            return try await session.data(for: request)
-        } catch let error as URLError where error.code == .notConnectedToInternet || error.code == .networkConnectionLost {
-            throw APIError.offline
-        } catch let error where APIError.isCancellation(error) {
-            throw APIError.cancelled
+            let result: (Data, URLResponse)
+            if let transport { result = try await transport(request) }
+            else { result = try await session.data(for: request) }
+            guard !Task.isCancelled, access.withLock({ !$0.invalid && $0.epoch == started }) else {
+                throw APIError.cancelled
+            }
+            return result
         } catch {
+            guard !Task.isCancelled, !APIError.isCancellation(error) else { throw APIError.cancelled }
+            // 某个慢接口超时不代表主机离线，保留其它页面正在执行的请求。
+            if !probe, let urlError = error as? URLError, urlError.code == .timedOut {
+                throw APIError.transport(urlError.localizedDescription)
+            }
+            let notify = try access.withLock { state in
+                guard !state.invalid, state.epoch == started else { throw APIError.cancelled }
+                if state.offline { return nil as (@Sendable () -> Void)? }
+                state.offline = true
+                state.epoch += 1
+                return state.onLoss
+            }
+            notify?()
+            if let url = error as? URLError, [.notConnectedToInternet, .networkConnectionLost].contains(url.code) {
+                throw APIError.offline
+            }
             throw APIError.transport(error.localizedDescription)
         }
     }
 
-    private static func saveCookies(from response: HTTPURLResponse, for url: URL) {
+    private func saveCookies(from response: HTTPURLResponse, for url: URL) {
         var headerFields: [String: String] = [:]
         for (k, v) in response.allHeaderFields {
             if let key = k as? String, let val = v as? String {
@@ -180,7 +307,7 @@ final class MagpieAPIClient: Sendable {
         }
         let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: url)
         for cookie in cookies {
-            HTTPCookieStorage.shared.setCookie(cookie)
+            self.cookies?.setCookie(cookie)
         }
     }
 

@@ -6,6 +6,17 @@ import UIKit
 /// 统计、账本、热力图、上下文全部来自 `/api/usage*`、`/api/sessions`、`/api/context`。
 struct UsageView: View {
     @Environment(AppModel.self) private var app
+
+    var body: some View {
+        UsageContent().id(app.client.map(ObjectIdentifier.init))
+    }
+}
+
+private struct UsageContent: View {
+    @State private var visible = false
+    @State private var buddyOrder = BuddyPool.Order.original
+    @State private var expandedDisabled: Set<String> = []
+    @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @AppStorage("magpie_mask_accounts") private var maskAccounts = false
@@ -64,7 +75,12 @@ struct UsageView: View {
     }
 
     private var allQuotasCollapsed: Bool {
-        !displayedQuotas.isEmpty && displayedQuotas.allSatisfy { collapsedQuotaKeys.contains(quotaKey($0)) }
+        !displayedQuotas.isEmpty && displayedQuotas.allSatisfy { collapsed($0) }
+    }
+
+    private func collapsed(_ quota: QuotaItemDTO) -> Bool {
+        let key = quotaKey(quota)
+        return quota.off == true ? !expandedDisabled.contains(key) : collapsedQuotaKeys.contains(key)
     }
 
     private let periods: [(String, String)] = [
@@ -76,7 +92,7 @@ struct UsageView: View {
     ]
 
     private var loadKey: String {
-        "\(viewModel.tab.rawValue)|\(viewModel.period)"
+        "\(app.isConnected)|\(viewModel.tab.rawValue)|\(viewModel.period)|\(viewModel.viaAll)|\(app.state?.settings?.timeZone ?? "")"
     }
 
     var body: some View {
@@ -293,26 +309,23 @@ struct UsageView: View {
             } message: {
                 Text(actionError ?? "")
             }
+            .onAppear { visible = true }
+            .onDisappear {
+                visible = false
+                viewModel.invalidateReads()
+            }
             .task(id: loadKey) {
-                guard let client = app.client else { return }
+                guard !Task.isCancelled, let client = app.client else { return }
                 viewModel.serverTimeZone = app.state?.settings?.timeZone ?? ""
                 await viewModel.reloadForTab(client: client)
-                if viewModel.tab == .requests && scenePhase == .active {
-                    viewModel.startTraffic(client: client)
-                } else {
-                    viewModel.stopTraffic()
-                }
             }
-            .onDisappear {
-                viewModel.stopTraffic()
-            }
-            // 锁屏或切到后台时停掉每秒一次的流量请求，回到前台再继续
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active, viewModel.tab == .requests, let client = app.client {
-                    viewModel.startTraffic(client: client)
-                } else if phase != .active {
-                    viewModel.stopTraffic()
-                }
+            .task(id: visible && scenePhase == .active && app.isConnected && viewModel.tab == .requests) {
+                guard let client = app.client else { return }
+                await viewModel.pollTraffic(visible: {
+                    visible && scenePhase == .active && app.isConnected && viewModel.tab == .requests && app.client === client
+                }, fetch: {
+                    try await client.send(.get("/api/usage/traffic"), as: UsageTrafficDTO.self, timeout: 10)
+                })
             }
             .refreshable {
                 if let client = app.client {
@@ -441,56 +454,15 @@ struct UsageView: View {
 
             // 行 2: 时间周期选择胶囊（仅总览与请求按时间窗联动，会话与上下文显示各自统计范围与刷新）
             if viewModel.tab == .overview || viewModel.tab == .requests {
-                HStack(spacing: 8) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(periods, id: \.0) { item in
-                                Button {
-                                    viewModel.period = item.0
-                                    MagpieHaptics.light()
-                                } label: {
-                                    Text(item.1)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 4.5)
-                                        .background(viewModel.period == item.0 ? MagpieTheme.accent : MagpieTheme.pill, in: Capsule())
-                                        .foregroundStyle(viewModel.period == item.0 ? .white : MagpieTheme.textSecondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        periodButtons.fixedSize()
+                        Spacer(minLength: 0)
+                        periodActions.fixedSize()
                     }
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 4) {
-                        if viewModel.tab == .overview, let usage = viewModel.usage {
-                            HStack(spacing: 2) {
-                                Text("≈")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(MagpieTheme.green)
-                                Text(usage.formattedCost(in: app.currency))
-                                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                                    .foregroundStyle(MagpieTheme.green)
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3.5)
-                            .background(MagpieTheme.greenSoft, in: Capsule())
-                        }
-
-                        Button {
-                            if let client = app.client {
-                                Task { await viewModel.reloadForTab(client: client) }
-                            }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(MagpieTheme.textMuted)
-                                .padding(5)
-                                .background(MagpieTheme.pill, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(viewModel.isLoading || viewModel.isLedgerLoading)
+                    VStack(alignment: .trailing, spacing: 0) {
+                        ScrollView(.horizontal, showsIndicators: false) { periodButtons }
+                        periodActions
                     }
                 }
             }
@@ -500,29 +472,25 @@ struct UsageView: View {
     // MARK: - 总览 (Overview)
     @ViewBuilder
     private var overviewSection: some View {
+        if viewModel.quotaFailed || !app.isConnected {
+            Label(viewModel.quotas.isEmpty ? String(localized: "配额刷新失败，暂无数据") : String(localized: "配额刷新失败，以下为历史数据"), systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline).foregroundStyle(MagpieTheme.amber)
+        }
+        if let updated = viewModel.quotaUpdatedAt {
+            Text("配额最近获取于 \(updated.formatted(date: .abbreviated, time: .standard))")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if !viewModel.quotas.isEmpty { quotasSection }
         if let usage = viewModel.usage {
             // 统计范围切换（仅经由 magpie vs 包含本地会话）
             Toggle(
                 String(localized: "包含本地 Agent 会话"),
-                isOn: Binding(
-                    get: { viewModel.viaAll },
-                    set: { on in
-                        viewModel.viaAll = on
-                        if let client = app.client {
-                            Task { await viewModel.load(client: client, resetLedger: false) }
-                        }
-                    }
-                )
+                isOn: $viewModel.viaAll
             )
             .font(.subheadline)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .magpieCard()
-
-            // 1. 订阅配额卡片优先展示 (Web Allowances 官方最前列！)
-            if !viewModel.quotas.isEmpty {
-                quotasSection
-            }
 
             if !viewModel.spendCaps.isEmpty {
                 UsageSpendCapsCard(cards: viewModel.spendCaps, currency: app.currency)
@@ -588,6 +556,153 @@ struct UsageView: View {
         }
     }
 
+    private var periodButtons: some View {
+        HStack(spacing: 6) {
+            ForEach(periods, id: \.0) { item in
+                Button {
+                    viewModel.period = item.0
+                    MagpieHaptics.light()
+                } label: {
+                    Text(item.1)
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(viewModel.period == item.0 ? MagpieTheme.accent : MagpieTheme.pill, in: Capsule())
+                        .foregroundStyle(viewModel.period == item.0 ? .white : MagpieTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var periodActions: some View {
+        HStack(spacing: 4) {
+            if viewModel.tab == .overview, let usage = viewModel.usage {
+                HStack(spacing: 2) {
+                    Text("≈")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(MagpieTheme.green)
+                    Text(usage.formattedCost(in: app.currency))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(MagpieTheme.green)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(MagpieTheme.greenSoft, in: Capsule())
+            }
+
+            Button {
+                if let client = app.client {
+                    Task { await viewModel.reloadForTab(client: client) }
+                }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MagpieTheme.textMuted)
+                    .padding(5)
+                    .background(MagpieTheme.pill, in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("刷新用量")
+            .buttonStyle(.plain)
+            .disabled(viewModel.isLoading || viewModel.isLedgerLoading)
+        }
+    }
+
+    private var quotaTitle: some View {
+        MagpieSectionLabel(title: String(localized: "订阅额度与余量"), detail: String(localized: "\(displayedQuotas.count) 个账户"))
+    }
+
+    private var quotaActions: some View {
+        HStack(spacing: 8) {
+            if displayedQuotas.count >= 2 {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        if allQuotasCollapsed {
+                            collapsedQuotaKeys.removeAll()
+                            expandedDisabled = Set(displayedQuotas.filter { $0.off == true }.map(quotaKey))
+                        } else {
+                            expandedDisabled.removeAll()
+                            collapsedQuotaKeys = Set(displayedQuotas.map(quotaKey))
+                        }
+                    }
+                    MagpieHaptics.light()
+                } label: {
+                    Label(
+                        allQuotasCollapsed ? String(localized: "全部展开") : String(localized: "全部折叠"),
+                        systemImage: allQuotasCollapsed ? "chevron.down" : "chevron.up"
+                    )
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MagpieTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(MagpieTheme.pill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            if quotaProviders.count >= 2 {
+                Button {
+                    activeSheet = .quotaOrder
+                } label: {
+                    Label(String(localized: "调整顺序"), systemImage: "arrow.up.arrow.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MagpieTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(MagpieTheme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            if viewModel.isWarmingAll {
+                ProgressView().controlSize(.small)
+            } else if warmableAgents.count > 1 {
+                Menu {
+                    Button(String(localized: "预热全部 (Codex + Claude)")) {
+                        if let client = app.client {
+                            Task { await viewModel.warmAll(client: client, agents: warmableAgents) }
+                        }
+                    }
+                    Button(String(localized: "仅预热 Codex")) {
+                        if let client = app.client {
+                            Task { await viewModel.warmAll(client: client, agents: ["codex"]) }
+                        }
+                    }
+                    Button(String(localized: "仅预热 Claude")) {
+                        if let client = app.client {
+                            Task { await viewModel.warmAll(client: client, agents: ["claude"]) }
+                        }
+                    }
+                } label: {
+                    Label(String(localized: "预热账号"), systemImage: "flame.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MagpieTheme.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(MagpieTheme.amber.opacity(0.14), in: Capsule())
+                }
+            } else if let onlyAgent = warmableAgents.first {
+                Button {
+                    if let client = app.client {
+                        Task { await viewModel.warmAll(client: client, agents: [onlyAgent]) }
+                    }
+                } label: {
+                    Label(String(localized: "预热账号"), systemImage: "flame.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MagpieTheme.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(MagpieTheme.amber.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            if viewModel.isRefreshingQuota {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(minHeight: 44)
+    }
+
     private var warmableAgents: [String] {
         var list: [String] = []
         if viewModel.quotas.contains(where: { $0.provider == "codex" }) { list.append("codex") }
@@ -598,89 +713,18 @@ struct UsageView: View {
     // MARK: - 配额与余量卡片 (Web 1:1 Allowances / Quotas)
     private var quotasSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                MagpieSectionLabel(title: String(localized: "订阅额度与余量"), detail: String(localized: "\(displayedQuotas.count) 个账户"))
-                Spacer()
-                if displayedQuotas.count >= 2 {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            if allQuotasCollapsed {
-                                collapsedQuotaKeys.removeAll()
-                            } else {
-                                collapsedQuotaKeys = Set(displayedQuotas.map(quotaKey))
-                            }
-                        }
-                        MagpieHaptics.light()
-                    } label: {
-                        Label(
-                            allQuotasCollapsed ? String(localized: "全部展开") : String(localized: "全部折叠"),
-                            systemImage: allQuotasCollapsed ? "chevron.down" : "chevron.up"
-                        )
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(MagpieTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(MagpieTheme.pill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    quotaTitle.fixedSize()
+                    Spacer(minLength: 4)
+                    quotaActions.fixedSize()
                 }
-                if quotaProviders.count >= 2 {
-                    Button {
-                        activeSheet = .quotaOrder
-                    } label: {
-                        Label(String(localized: "调整顺序"), systemImage: "arrow.up.arrow.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(MagpieTheme.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(MagpieTheme.accentSoft, in: Capsule())
+                VStack(alignment: .leading, spacing: 4) {
+                    quotaTitle
+                    ViewThatFits(in: .horizontal) {
+                        quotaActions.fixedSize()
+                        quotaActions.labelStyle(.iconOnly)
                     }
-                    .buttonStyle(.plain)
-                }
-                if viewModel.isWarmingAll {
-                    ProgressView().controlSize(.small)
-                } else if warmableAgents.count > 1 {
-                    Menu {
-                        Button(String(localized: "预热全部 (Codex + Claude)")) {
-                            if let client = app.client {
-                                Task { await viewModel.warmAll(client: client, agents: warmableAgents) }
-                            }
-                        }
-                        Button(String(localized: "仅预热 Codex")) {
-                            if let client = app.client {
-                                Task { await viewModel.warmAll(client: client, agents: ["codex"]) }
-                            }
-                        }
-                        Button(String(localized: "仅预热 Claude")) {
-                            if let client = app.client {
-                                Task { await viewModel.warmAll(client: client, agents: ["claude"]) }
-                            }
-                        }
-                    } label: {
-                        Label(String(localized: "预热账号"), systemImage: "flame.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(MagpieTheme.amber)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(MagpieTheme.amber.opacity(0.14), in: Capsule())
-                    }
-                } else if let onlyAgent = warmableAgents.first {
-                    Button {
-                        if let client = app.client {
-                            Task { await viewModel.warmAll(client: client, agents: [onlyAgent]) }
-                        }
-                    } label: {
-                        Label(String(localized: "预热账号"), systemImage: "flame.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(MagpieTheme.amber)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(MagpieTheme.amber.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                if viewModel.isRefreshingQuota {
-                    ProgressView().controlSize(.small)
                 }
             }
 
@@ -690,10 +734,17 @@ struct UsageView: View {
                     .foregroundStyle(MagpieTheme.textSecondary)
             }
 
-            VStack(spacing: 8) {
-                ForEach(Array(displayedQuotas.enumerated()), id: \.offset) { _, quota in
-                    quotaCard(quota)
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let pools = BuddyPool.make(displayedQuotas, now: context.date, timeZone: viewModel.serverTimeZone)
+                ForEach(pools) { pool in
+                    BuddySummaryView(pool: pool, historical: viewModel.quotaFailed || !app.isConnected, models: viewModel.creditModels, order: $buddyOrder)
+                    ForEach(pool.sorted(buddyOrder), id: \.quota.id) { account in
+                        quotaCard(account.quota, buddy: account)
+                    }
                 }
+            }
+            ForEach(Array(displayedQuotas.filter { $0.buddyKind == nil }.enumerated()), id: \.offset) { _, quota in
+                quotaCard(quota)
             }
         }
     }
@@ -730,11 +781,11 @@ struct UsageView: View {
         }
     }
 
-    private func quotaCard(_ quota: QuotaItemDTO) -> some View {
+    private func quotaCard(_ quota: QuotaItemDTO, buddy: BuddyPool.Account? = nil) -> some View {
         let key = quotaKey(quota)
-        let isCollapsed = collapsedQuotaKeys.contains(key)
+        let isCollapsed = collapsed(quota)
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 MagpieIconView(icon: quota.icon ?? quota.provider, name: quota.name, size: 24, cornerRadius: 6)
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -754,13 +805,13 @@ struct UsageView: View {
                 Spacer(minLength: 4)
 
                 // 卡片头部直接给出可用积分，扫一眼就能比较各账号
-                if let summary = quota.creditSummaryWindow, let left = summary.leftAmount {
+                if quota.off != true, let summary = quota.creditSummaryWindow, let left = buddy == nil ? summary.leftAmount : buddy?.balance {
                     VStack(alignment: .trailing, spacing: 0) {
                         Text(QuotaFormat.amount(left))
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(summary.percentUsed > 80 ? MagpieTheme.amber : MagpieTheme.green)
-                        Text(String(localized: "可用\(summary.unitLabel)"))
+                        Text((viewModel.quotaFailed || !app.isConnected) ? String(localized: "历史余额") : String(localized: "可用\(summary.unitLabel)"))
                             .font(.system(size: 8.5))
                             .foregroundStyle(MagpieTheme.textMuted)
                     }
@@ -776,13 +827,19 @@ struct UsageView: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(MagpieTheme.textMuted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("刷新额度")
+                .disabled(viewModel.isRefreshingQuota || !app.isConnected)
 
                 // 单卡折叠/展开
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
-                        if isCollapsed {
+                        if quota.off == true {
+                            if isCollapsed { expandedDisabled.insert(key) } else { expandedDisabled.remove(key) }
+                        } else if isCollapsed {
                             collapsedQuotaKeys.remove(key)
                         } else {
                             collapsedQuotaKeys.insert(key)
@@ -793,19 +850,27 @@ struct UsageView: View {
                     Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(MagpieTheme.textMuted)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isCollapsed ? String(localized: "展开额度卡片") : String(localized: "折叠额度卡片"))
             }
 
+            if let buddy, buddy.health != .disabled {
+                Text("\(buddy.status) · \(buddy.checkinText)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !isCollapsed {
+                if let date = QuotaFormat.date(quota.readAt) {
+                    Text("最近读取 \(date.formatted(date: .abbreviated, time: .standard))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let readError = quota.readError, !readError.isEmpty {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 9.5))
-                    Text(readError)
+                    Text(maskAccounts ? String(localized: "读取失败，显示历史数据") : String(localized: "读取失败，显示历史数据 · \(readError)"))
                         .font(.system(size: 10))
                         .lineLimit(2)
                 }
@@ -824,7 +889,7 @@ struct UsageView: View {
             }
 
             if let error = quota.error, !error.isEmpty {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
+                Label(maskAccounts ? String(localized: "额度异常") : error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 9.5))
                     .foregroundStyle(MagpieTheme.red)
                     .lineLimit(3)
@@ -837,11 +902,11 @@ struct UsageView: View {
             if let windows = quota.windows, !windows.isEmpty {
                 VStack(spacing: 7) {
                     ForEach(Array(windows.enumerated()), id: \.offset) { index, win in
-                        // 同一批积分包会同时出现在「额外积分」和「积分合计」，过期提示只显示一次
                         let repeatsExpiry = windows.prefix(index).contains {
-                            $0.expiringSoon != nil && $0.runsOutAt == win.runsOutAt
+                            $0.expiringSoon != nil && $0.expiringSoon?.date == win.expiringSoon?.date
                         }
-                        quotaWindowRow(win, showsExpiry: !repeatsExpiry)
+                        let matches = buddy == nil || (buddy?.quantity != nil && buddy?.quantity == win.runsOut && buddy?.expiry == win.expiringSoon?.date)
+                        quotaWindowRow(win, showsExpiry: matches && !repeatsExpiry)
                     }
                 }
             }
@@ -1744,10 +1809,7 @@ struct UsageView: View {
 
     private func applyFilters() {
         guard let client = app.client else { return }
-        Task {
-            await viewModel.loadLedger(client: client, reset: true)
-            await viewModel.loadHeatmap(client: client)
-        }
+        Task { await viewModel.reloadFilters(client: client) }
     }
 
     // MARK: - 53 周日历用量热力图 (GitHub 风格)

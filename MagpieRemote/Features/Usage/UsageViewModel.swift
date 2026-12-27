@@ -41,8 +41,28 @@ final class UsageViewModel {
     var tune: TuneStateDTO?
     var archiveState: ArchiveStateDTO?
 
-    var period = "today"
-    var tab: UsageTab = .overview
+    var period = "today" {
+        didSet { if oldValue != period { invalidateReads() } }
+    }
+    var tab: UsageTab = .overview {
+        didSet { if oldValue != tab { invalidateReads() } }
+    }
+
+    func invalidateReads() {
+        loadID = UUID()
+        ledgerID = UUID()
+        heatID = UUID()
+        contextID = UUID()
+        sessionID = UUID()
+        tuneID = UUID()
+        quotaID = UUID()
+        isLoading = false
+        isLedgerLoading = false
+        isHeatmapLoading = false
+        isSessionsLoading = false
+        isContextLoading = false
+        isRefreshingQuota = false
+    }
     /// 概览统计是否包含本地 Agent 会话调用（`via=all`），关闭表示仅统计经由 magpie 网关。
     var viaAll = true
     var isLoading = false
@@ -70,10 +90,36 @@ final class UsageViewModel {
         serverTimeZone.isEmpty ? TimeZone.current.identifier : serverTimeZone
     }
 
+    @ObservationIgnored private var loadID = UUID()
+    @ObservationIgnored private var quotaID = UUID()
+    @ObservationIgnored private var ledgerID = UUID()
+    @ObservationIgnored private var heatID = UUID()
+    @ObservationIgnored private var sessionID = UUID()
+    @ObservationIgnored private var contextID = UUID()
+    @ObservationIgnored private var tuneID = UUID()
+    private(set) var quotaUpdatedAt: Date?
+    private(set) var quotaFailed = false
+    private(set) var creditModels: [String: [ProviderModelDTO]] = [:]
+
+    private var filters: [String] {
+        [period, effectiveTimeZone, ledgerQuery, String(ledgerFailedOnly), String(ledgerRetriedOnly),
+         ledgerProvider, ledgerAgent, ledgerPurpose, ledgerComputer, ledgerLabel]
+    }
+
     func load(client: MagpieAPIClient, resetLedger: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        loadID = id
+        if !isRefreshingQuota { quotaID = UUID() }
+        let previousQuota = quotaID
+        let previousLedger = ledgerID
+        let scope = (tab, period, viaAll, effectiveTimeZone)
+        func current() -> Bool {
+            !Task.isCancelled && id == loadID && scope == (tab, period, viaAll, effectiveTimeZone)
+        }
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if id == loadID { isLoading = false } }
         do {
             var usageQuery = [
                 URLQueryItem(name: "period", value: period),
@@ -87,24 +133,52 @@ final class UsageViewModel {
                 as: UsageDTO.self,
                 timeout: 60
             )
+            guard current() else { return }
             self.usage = usage
         } catch {
+            guard current() else { return }
             errorMessage = APIError.message(for: error)
         }
-        do {
-            quotas = try await client.send(.get("/api/usage/quotas"), as: [QuotaItemDTO].self, timeout: 60)
-        } catch {
-            // 配额失败不覆盖主统计
+        if quotaID == previousQuota && !isRefreshingQuota {
+            await fetchQuotas(client: client)
         }
-        await loadSpendCaps(client: client)
-        if resetLedger {
+        guard current() else { return }
+        if let cards = try? await client.send(.get("/api/usage/spendcaps"), as: [SpendCapCardDTO].self, timeout: 30), current() {
+            spendCaps = cards
+        }
+        if resetLedger && current() && previousLedger == ledgerID {
             await loadLedger(client: client, reset: true)
         }
     }
 
-    func loadSpendCaps(client: MagpieAPIClient) async {
-        if let cards = try? await client.send(.get("/api/usage/spendcaps"), as: [SpendCapCardDTO].self, timeout: 30) {
-            spendCaps = cards
+    private func fetchQuotas(client: MagpieAPIClient, provider: String? = nil) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        quotaID = id
+        isRefreshingQuota = provider != nil
+        defer { if quotaID == id { isRefreshingQuota = false } }
+        let endpoint = provider.map {
+            Endpoint(path: "/api/usage/quotas/refresh", method: .post, query: [URLQueryItem(name: "provider", value: $0)])
+        } ?? .get("/api/usage/quotas")
+        do {
+            let result = try await client.send(endpoint, as: [QuotaItemDTO].self, timeout: 60)
+            guard !Task.isCancelled, id == quotaID else { return }
+            quotas = result
+            quotaFailed = client.isOffline
+            guard !client.isOffline else { return }
+            quotaUpdatedAt = Date()
+            creditModels = [:]
+            isRefreshingQuota = false
+            let ids = Set(result.filter { $0.buddyKind != nil }.map(\.provider))
+            guard tab == .overview, !ids.isEmpty,
+                  let response = try? await client.send(.get("/api/providers"), as: ProvidersResponseDTO.self, timeout: 30),
+                  !Task.isCancelled, id == quotaID else { return }
+            for provider in response.providers where ids.contains(provider.id) {
+                creditModels[provider.id] = provider.models?.filter { $0.peakHours?.credits == true }
+            }
+        } catch {
+            guard !Task.isCancelled, id == quotaID else { return }
+            quotaFailed = true
         }
     }
 
@@ -124,19 +198,24 @@ final class UsageViewModel {
         }
     }
 
-    func loadLedger(client: MagpieAPIClient, reset: Bool) async {
+    func loadLedger(client: MagpieAPIClient, reset: Bool, page: Int = 1) async {
+        guard !Task.isCancelled, reset || (ledgerHasMore && !isLedgerLoading) else { return }
+        let offset = reset ? (max(1, min(page, Int.max / pageSize)) - 1) * pageSize : ledgerOffset
+        let id = UUID()
+        ledgerID = id
+        let queryFilters = filters
         if reset {
-            ledgerOffset = 0
             ledgerHasMore = false
-        } else if !ledgerHasMore {
-            return
+            ledger = nil
+            ledgerTotal = 0
+            ledgerOffset = 0
         }
         isLedgerLoading = true
-        defer { isLedgerLoading = false }
+        defer { if id == ledgerID { isLedgerLoading = false } }
         do {
             var query = [
                 URLQueryItem(name: "period", value: period),
-                URLQueryItem(name: "offset", value: "\(ledgerOffset)"),
+                URLQueryItem(name: "offset", value: "\(offset)"),
                 URLQueryItem(name: "limit", value: "\(pageSize)"),
                 URLQueryItem(name: "tz", value: effectiveTimeZone)
             ]
@@ -155,6 +234,7 @@ final class UsageViewModel {
                 as: UsageLedgerDTO.self,
                 timeout: 60
             )
+            guard !Task.isCancelled, ledgerID == id, filters == queryFilters else { return }
             let rows = response.rows ?? []
             if reset || ledger == nil {
                 self.ledger = response
@@ -163,17 +243,23 @@ final class UsageViewModel {
                 existing.tools = response.tools
                 self.ledger = existing
             }
-            ledgerOffset += rows.count
+            ledgerOffset = offset + rows.count
             ledgerTotal = response.total ?? ledgerTotal
             ledgerHasMore = rows.count >= pageSize && ledgerOffset < (response.total ?? 0)
         } catch {
+            guard !Task.isCancelled, ledgerID == id, filters == queryFilters else { return }
             errorMessage = APIError.message(for: error)
         }
     }
 
     func loadHeatmap(client: MagpieAPIClient) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        heatID = id
+        let queryFilters = filters
+        heatmap = nil
         isHeatmapLoading = true
-        defer { isHeatmapLoading = false }
+        defer { if heatID == id { isHeatmapLoading = false } }
         do {
             var query: [URLQueryItem] = [
                 URLQueryItem(name: "tz", value: effectiveTimeZone)
@@ -181,17 +267,21 @@ final class UsageViewModel {
             let q = ledgerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty { query.append(URLQueryItem(name: "q", value: q)) }
             if ledgerFailedOnly { query.append(URLQueryItem(name: "failed", value: "1")) }
+            if ledgerRetriedOnly { query.append(URLQueryItem(name: "retried", value: "1")) }
             if !ledgerProvider.isEmpty { query.append(URLQueryItem(name: "provider", value: ledgerProvider)) }
             if !ledgerAgent.isEmpty { query.append(URLQueryItem(name: "agent", value: ledgerAgent)) }
             if !ledgerPurpose.isEmpty { query.append(URLQueryItem(name: "purpose", value: ledgerPurpose)) }
             if !ledgerComputer.isEmpty { query.append(URLQueryItem(name: "computer", value: ledgerComputer)) }
             if !ledgerLabel.isEmpty { query.append(URLQueryItem(name: "label", value: ledgerLabel)) }
-            heatmap = try await client.send(
+            let response = try await client.send(
                 .get("/api/usage/heatmap", query: query),
                 as: UsageHeatmapDTO.self,
                 timeout: 60
             )
+            guard !Task.isCancelled, heatID == id, queryFilters == filters else { return }
+            heatmap = response
         } catch {
+            guard !Task.isCancelled, heatID == id, queryFilters == filters else { return }
             // 热力图失败不覆盖其他数据
         }
     }
@@ -201,79 +291,64 @@ final class UsageViewModel {
 
     /// 请求账本直接跳转到指定页（1-indexed，`3467bc9`）。
     func loadLedgerPage(client: MagpieAPIClient, page: Int) async {
-        let clampedPage = max(1, page)
-        ledgerOffset = (clampedPage - 1) * pageSize
-        isLedgerLoading = true
-        defer { isLedgerLoading = false }
-        do {
-            var query = [
-                URLQueryItem(name: "period", value: period),
-                URLQueryItem(name: "offset", value: "\(ledgerOffset)"),
-                URLQueryItem(name: "limit", value: "\(pageSize)"),
-                URLQueryItem(name: "tz", value: effectiveTimeZone)
-            ]
-            let q = ledgerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty { query.append(URLQueryItem(name: "q", value: q)) }
-            if ledgerFailedOnly { query.append(URLQueryItem(name: "failed", value: "1")) }
-            if ledgerRetriedOnly { query.append(URLQueryItem(name: "retried", value: "1")) }
-            if !ledgerProvider.isEmpty { query.append(URLQueryItem(name: "provider", value: ledgerProvider)) }
-            if !ledgerAgent.isEmpty { query.append(URLQueryItem(name: "agent", value: ledgerAgent)) }
-            if !ledgerPurpose.isEmpty { query.append(URLQueryItem(name: "purpose", value: ledgerPurpose)) }
-            if !ledgerComputer.isEmpty { query.append(URLQueryItem(name: "computer", value: ledgerComputer)) }
-            if !ledgerLabel.isEmpty { query.append(URLQueryItem(name: "label", value: ledgerLabel)) }
-            let response: UsageLedgerDTO = try await client.send(
-                .get("/api/usage/requests", query: query),
-                as: UsageLedgerDTO.self,
-                timeout: 60
-            )
-            self.ledger = response
-            let rows = response.rows ?? []
-            ledgerTotal = response.total ?? ledgerTotal
-            ledgerOffset = (clampedPage - 1) * pageSize + rows.count
-            ledgerHasMore = rows.count >= pageSize && ledgerOffset < ledgerTotal
-        } catch {
-            errorMessage = APIError.message(for: error)
-        }
+        await loadLedger(client: client, reset: true, page: page)
     }
 
     func loadSessions(client: MagpieAPIClient) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        sessionID = id
         isSessionsLoading = true
-        defer { isSessionsLoading = false }
+        defer { if sessionID == id { isSessionsLoading = false } }
         do {
             let response: SessionsResponseDTO = try await client.send(
                 .get("/api/sessions"),
                 as: SessionsResponseDTO.self,
-                timeout: 60
+                timeout: MagpieAPIClient.sessionListTimeout
             )
+            guard !Task.isCancelled, sessionID == id else { return }
             sessions = response.sessions
         } catch {
+            guard !Task.isCancelled, sessionID == id else { return }
             errorMessage = APIError.message(for: error)
         }
     }
 
     func loadContext(client: MagpieAPIClient) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        contextID = id
         isContextLoading = true
-        defer { isContextLoading = false }
+        defer { if contextID == id { isContextLoading = false } }
         do {
-            context = try await client.send(
+            let response = try await client.send(
                 .get("/api/context", query: [URLQueryItem(name: "days", value: "30")]),
                 as: UsageContextDTO.self,
                 timeout: 60
             )
+            guard !Task.isCancelled, contextID == id else { return }
+            context = response
         } catch {
+            guard !Task.isCancelled, contextID == id else { return }
             errorMessage = APIError.message(for: error)
         }
     }
 
     /// 官方的上下文优化建议（`GET /api/tune?days=`）。
     func loadTune(client: MagpieAPIClient, days: Int = 30) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        tuneID = id
         do {
-            tune = try await client.send(
+            let response = try await client.send(
                 .get("/api/tune", query: [URLQueryItem(name: "days", value: "\(days)")]),
                 as: TuneStateDTO.self,
                 timeout: 60
             )
+            guard !Task.isCancelled, tuneID == id else { return }
+            tune = response
         } catch {
+            guard !Task.isCancelled, tuneID == id else { return }
             // 建议失败不覆盖上下文卡片
         }
     }
@@ -365,9 +440,7 @@ final class UsageViewModel {
         } else {
             warmAllMessage = String(localized: "预热完成：\(okCount) 成功，\(errCount) 失败")
         }
-        if let updated = try? await client.send(.get("/api/usage/quotas"), as: [QuotaItemDTO].self, timeout: 60) {
-            quotas = updated
-        }
+        await fetchQuotas(client: client)
     }
 
     private func tuneChange(
@@ -404,21 +477,7 @@ final class UsageViewModel {
 
     /// 刷新单张配额卡（官方 `POST /api/usage/quotas/refresh?provider=`）。
     func refreshQuota(client: MagpieAPIClient, provider: String) async {
-        isRefreshingQuota = true
-        defer { isRefreshingQuota = false }
-        do {
-            quotas = try await client.send(
-                Endpoint(
-                    path: "/api/usage/quotas/refresh",
-                    method: .post,
-                    query: [URLQueryItem(name: "provider", value: provider)]
-                ),
-                as: [QuotaItemDTO].self,
-                timeout: 45
-            )
-        } catch {
-            errorMessage = APIError.message(for: error)
-        }
+        await fetchQuotas(client: client, provider: provider)
     }
 
     var isRefreshingQuota = false
@@ -529,61 +588,66 @@ final class UsageViewModel {
 
     // MARK: - 实时流量（官方 `/api/usage/traffic`）
     var trafficText = ""
-    private var trafficTask: Task<Void, Never>?
+    @ObservationIgnored private var trafficID = UUID()
     private var trafficSamples: [(at: Date, up: Int64, down: Int64)] = []
 
-    func startTraffic(client: MagpieAPIClient) {
-        stopTraffic()
-        trafficTask = Task { [weak self] in
-            guard let self else { return }
-            await self.tickTraffic(client: client)
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                if Task.isCancelled { break }
-                await self.tickTraffic(client: client)
+    // SwiftUI 的 .task 持有整个循环。旧任务即使迟到也不能清理新任务的采样。
+    func pollTraffic(
+        sleep: @MainActor (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        visible: @MainActor () -> Bool,
+        fetch: @MainActor () async throws -> UsageTrafficDTO
+    ) async {
+        guard !Task.isCancelled, visible() else { return }
+        let id = UUID()
+        trafficID = id
+        clearTraffic()
+        defer { if id == trafficID { clearTraffic() } }
+        var delay = 1
+        while !Task.isCancelled && id == trafficID && visible() {
+            do {
+                let traffic = try await fetch()
+                guard !Task.isCancelled, id == trafficID, visible() else { return }
+                guard let up = traffic.up, let down = traffic.down, up >= 0, down >= 0 else {
+                    throw URLError(.cannotParseResponse)
+                }
+                recordTraffic(up: up, down: down, requests: traffic.requests ?? 0)
+                delay = 1
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, id == trafficID, visible() else { return }
+                clearTraffic()
+                delay = min(delay * 2, 30)
             }
+            do { try await sleep(delay) } catch { return }
         }
     }
 
-    func stopTraffic() {
-        trafficTask?.cancel()
-        trafficTask = nil
+    private func clearTraffic() {
         trafficSamples = []
         trafficText = ""
     }
 
-    private func tickTraffic(client: MagpieAPIClient) async {
-        do {
-            let traffic: UsageTrafficDTO = try await client.send(
-                .get("/api/usage/traffic"),
-                as: UsageTrafficDTO.self
-            )
-            guard let up = traffic.up, let down = traffic.down else {
-                trafficText = ""
-                return
-            }
-            let now = Date()
-            if let last = trafficSamples.last, up < last.up || down < last.down {
-                // 网关重启后计数从头开始
-                trafficSamples = []
-            }
-            trafficSamples.append((now, up, down))
-            while trafficSamples.count > 2,
-                  now.timeIntervalSince(trafficSamples[1].at) >= 3 {
-                trafficSamples.removeFirst()
-            }
-            guard let first = trafficSamples.first else { return }
-            let dt = now.timeIntervalSince(first.at)
-            let upRate = dt > 0 ? Double(up - first.up) / dt : 0
-            let downRate = dt > 0 ? Double(down - first.down) / dt : 0
-            if (traffic.requests ?? 0) == 0 && upRate <= 0 && downRate <= 0 {
-                trafficText = ""
-            } else if dt > 0 {
-                trafficText = "↑ \(Self.byteRate(upRate))/s · ↓ \(Self.byteRate(downRate))/s"
-            } else {
-                trafficText = ""
-            }
-        } catch {
+    private func recordTraffic(up: Int64, down: Int64, requests: Int) {
+        let now = Date()
+        if let last = trafficSamples.last, up < last.up || down < last.down {
+            // 网关重启后计数从头开始
+            trafficSamples = []
+        }
+        trafficSamples.append((now, up, down))
+        while trafficSamples.count > 2,
+              now.timeIntervalSince(trafficSamples[1].at) >= 3 {
+            trafficSamples.removeFirst()
+        }
+        guard let first = trafficSamples.first else { return }
+        let dt = now.timeIntervalSince(first.at)
+        let upRate = dt > 0 ? Double(up - first.up) / dt : 0
+        let downRate = dt > 0 ? Double(down - first.down) / dt : 0
+        if requests == 0 && upRate <= 0 && downRate <= 0 {
+            trafficText = ""
+        } else if dt > 0 {
+            trafficText = "↑ \(Self.byteRate(upRate))/s · ↓ \(Self.byteRate(downRate))/s"
+        } else {
             trafficText = ""
         }
     }
@@ -599,19 +663,29 @@ final class UsageViewModel {
     }
 
     func reloadForTab(client: MagpieAPIClient) async {
+        guard !Task.isCancelled else { return }
         switch tab {
         case .overview:
             await load(client: client)
         case .requests:
-            await load(client: client)
-            await loadHeatmap(client: client)
-            await loadLedger(client: client, reset: true)
+            async let stats: Void = load(client: client)
+            await reloadFilters(client: client)
+            await stats
         case .sessions:
             await loadSessions(client: client)
         case .context:
+            async let advice: Void = loadTune(client: client)
             await loadContext(client: client)
-            await loadTune(client: client)
+            await advice
         }
+    }
+
+    func reloadFilters(client: MagpieAPIClient) async {
+        guard !Task.isCancelled, tab == .requests else { return }
+        errorMessage = nil
+        async let heat: Void = loadHeatmap(client: client)
+        await loadLedger(client: client, reset: true)
+        await heat
     }
 
     var ledgerRows: [UsageLedgerRowDTO] { ledger?.rows ?? [] }

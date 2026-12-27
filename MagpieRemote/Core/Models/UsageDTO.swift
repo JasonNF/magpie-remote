@@ -89,6 +89,10 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
     var windows: [QuotaWindowDTO]?
     var actions: [QuotaActionDTO]?
     var off: Bool?
+    // 仅接受账号级显式布尔状态。缺省、提醒、模型级状态和估算原因都不能推断账号受限。
+    var signedIn: Bool?
+    var rest: Bool?
+    var queued: Bool?
     var lastServedAt: String?
     var checkin: Checkin?
     var daily: Daily?
@@ -122,7 +126,7 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case provider, name, user, icon, plan, balance, error, readAt, readError, windows, actions
-        case off, lastServedAt, checkin, daily, moreDaily
+        case off, signedIn, rest, queued, lastServedAt, checkin, daily, moreDaily
     }
 
     init(
@@ -158,9 +162,12 @@ struct QuotaItemDTO: Codable, Sendable, Identifiable, Hashable {
         plan = QuotaDecoding.string(c, .plan)
         balance = QuotaDecoding.string(c, .balance)
         error = QuotaDecoding.string(c, .error)
-        readAt = QuotaDecoding.string(c, .readAt)
+        readAt = QuotaDecoding.time(c, .readAt)
         readError = QuotaDecoding.string(c, .readError)
         off = try? c.decodeIfPresent(Bool.self, forKey: .off)
+        signedIn = try? c.decodeIfPresent(Bool.self, forKey: .signedIn)
+        rest = try? c.decodeIfPresent(Bool.self, forKey: .rest)
+        queued = try? c.decodeIfPresent(Bool.self, forKey: .queued)
         lastServedAt = QuotaDecoding.time(c, .lastServedAt)
         checkin = try? c.decodeIfPresent(Checkin.self, forKey: .checkin)
         daily = try? c.decodeIfPresent(Daily.self, forKey: .daily)

@@ -17,6 +17,8 @@ struct ConnectionListView: View {
                     // MARK: - 官方品牌 Header
                     brandHeader
 
+                    if app.client != nil { ConnectionStatusBar() }
+
                     // MARK: - 错误提示条
                     if app.phase == .error, let message = app.errorMessage {
                         Button {

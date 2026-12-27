@@ -220,6 +220,7 @@ struct MainTabView: View {
     @State private var compactSelection: AppPage = MainTabView.initialPage
     @State private var regularSelection: AppPage = MainTabView.initialPage
     @State private var isMoreBubblePresented = false
+    @State private var floatingBarHeight: CGFloat = 60
     @State private var activePresentedPage: AppPage?
     @State private var showingCustomizationSheet = false
 
@@ -340,6 +341,11 @@ struct MainTabView: View {
             }
             .tabViewStyle(.tabBarOnly)
             .toolbar(.hidden, for: .tabBar)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if rail == nil {
+                    Color.clear.frame(height: floatingBarHeight + 8).allowsHitTesting(false)
+                }
+            }
             .onChange(of: tabStore.pinnedTabs, initial: true) { _, newPinned in
                 if !newPinned.contains(compactSelection) {
                     compactSelection = newPinned.first ?? .agents
@@ -372,6 +378,11 @@ struct MainTabView: View {
                     isMoreBubblePresented.toggle()
                 }
             )
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                rail == nil ? proxy.size.height : 0
+            } action: { height in
+                if height > 0 { floatingBarHeight = height }
+            }
             .padding(.trailing, rail == .trailing ? railPadding : 0)
             .padding(.leading, rail == .leading ? railPadding : 0)
             .padding(.bottom, rail != nil ? 6 : 8)

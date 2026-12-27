@@ -1,120 +1,196 @@
 import Foundation
 import Observation
 
+struct SessionIndex: Sendable {
+    struct Row: Identifiable, Sendable {
+        let id: String
+        let offset: Int
+    }
+
+    struct Result: Sendable {
+        var rows: [Row] = []
+        var tokens = 0
+        var cost = 0.0
+
+        mutating func add(_ row: Row, session: SessionDTO) {
+            rows.append(row)
+            tokens += session.totalTokens
+            cost += session.effectiveCost
+        }
+    }
+
+    let sessions: [SessionDTO]
+    private(set) var agents: [(id: String, title: String)] = []
+    private var all = Result()
+    private var groups: [String: Result] = [:]
+
+    // 只保存原数组下标，按服务端顺序一次生成全部及各 Agent 的统计。
+    init(_ sessions: [SessionDTO] = []) {
+        self.sessions = sessions
+        for (offset, session) in sessions.enumerated() {
+            let row = Row(id: session.listID, offset: offset)
+            if groups[session.agent] == nil {
+                agents.append((session.agent, session.displayAgent))
+            }
+            all.add(row, session: session)
+            groups[session.agent, default: Result()].add(row, session: session)
+        }
+        agents.sort { $0.id < $1.id }
+    }
+
+    func group(_ agent: String) -> Result {
+        agent.isEmpty ? all : groups[agent] ?? Result()
+    }
+
+    @concurrent static func build(_ sessions: [SessionDTO]) async -> SessionIndex {
+        SessionIndex(sessions)
+    }
+
+    @concurrent func matches(_ query: String, agent: String) async throws -> Result {
+        var result = Result()
+        for row in group(agent).rows {
+            try Task.checkCancellation()
+            let session = sessions[row.offset]
+            if session.displayTitle.localizedCaseInsensitiveContains(query)
+                || session.agent.localizedCaseInsensitiveContains(query)
+                || session.id.localizedCaseInsensitiveContains(query) {
+                result.add(row, session: session)
+            }
+        }
+        return result
+    }
+}
+
 @Observable
 @MainActor
 final class SessionsViewModel {
-    var sessions: [SessionDTO] = []
-    var stats: SessionsStatsResponseDTO?
-    var saidHits: [SessionSaidHitDTO] = []
-    var saidIndexed: Int?
-    var saidTotal: Int?
-    var saidCut = false
-    var isSearchingSaid = false
-    var isLoadingMoreTranscript = false
-    var isLoading = false
+    private(set) var index = SessionIndex()
+    private(set) var result = SessionIndex.Result()
+    private static let batchSize = 60
+    private var limit = batchSize
+    var visibleRows: ArraySlice<SessionIndex.Row> { result.rows.prefix(limit) }
+    func showMore() { limit += Self.batchSize }
+
+    var searchText = "" {
+        didSet {
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard query != trimmed else { return }
+            query = trimmed
+            resetSearch()
+        }
+    }
+    var selectedAgent = "" {
+        didSet { if oldValue != selectedAgent { resetSearch() } }
+    }
+    private(set) var query = ""
+    private(set) var localRevision = 0
+    private(set) var searchRevision = 0
+    private(set) var filtering = false
+    private(set) var saidHits: [SessionSaidHitDTO] = []
+    private(set) var saidIndexed: Int?
+    private(set) var saidTotal: Int?
+    private(set) var saidCut = false
+    private(set) var saidError: String?
+    private(set) var isSearchingSaid = false
+    private var loadTask: Task<Void, Never>?
+    var isLoading: Bool { loadTask != nil }
+    private(set) var loaded = false
     var errorMessage: String?
 
     func load(client: MagpieAPIClient) async {
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let res = try await client.send(.get("/api/sessions"), as: SessionsResponseDTO.self)
-            self.sessions = res.sessions
-            errorMessage = nil
-        } catch where APIError.isCancellation(error) {
-            // 被取消不是失败：保留现有列表和提示
-            return
-        } catch {
-            errorMessage = APIError.message(for: error)
-        }
-        Task { await loadStats(client: client, days: 30) }
-    }
-
-    /// 会话列表有 1.5 MB 左右，远程网络下要好几秒。下拉刷新或页面切走时 SwiftUI 会取消
-    /// 调用方的任务，请求跟着作废，下次还得重下。这里放到独立任务里跑完，只是不再等它。
-    func loadToCompletion(client: MagpieAPIClient) async {
-        await Task { await self.load(client: client) }.value
-    }
-
-    /// 获取近 N 天会话统计概览（`GET /api/sessions/stats`）。
-    func loadStats(client: MagpieAPIClient, days: Int = 30) async {
-        if let res = try? await client.send(
-            .get("/api/sessions/stats", query: [URLQueryItem(name: "days", value: "\(days)")]),
-            as: SessionsStatsResponseDTO.self,
-            timeout: 30
-        ) {
-            self.stats = res
+        await load {
+            try await client.send(.get("/api/sessions"), as: SessionsResponseDTO.self, timeout: MagpieAPIClient.sessionListTimeout).sessions
         }
     }
 
-    /// 跨全部 Agent 的对话全文检索（upstream `GET /api/sessions/said`）。
-    func searchSaid(client: MagpieAPIClient, query: String, agent: String = "", limit: Int = 50) async {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            saidHits = []
-            saidIndexed = nil
-            saidTotal = nil
-            saidCut = false
-            isSearchingSaid = false
-            return
-        }
-        isSearchingSaid = true
-        defer { isSearchingSaid = false }
-        var items = [
-            URLQueryItem(name: "q", value: trimmed),
-            URLQueryItem(name: "limit", value: "\(limit)")
-        ]
-        if !agent.isEmpty {
-            items.append(URLQueryItem(name: "agent", value: agent))
-        }
-        do {
-            let res: SessionSaidResponseDTO = try await client.send(
-                .get("/api/sessions/said", query: items),
-                as: SessionSaidResponseDTO.self,
-                timeout: 30
-            )
-            guard !Task.isCancelled else { return }
-            saidHits = res.hits
-            saidIndexed = res.indexed
-            saidTotal = res.total
-            saidCut = res.cut == true
-        } catch {
-            // 全文检索失败不影响本地标题筛选
-        }
-    }
-
-    /// 拉取指定会话的完整对话流与工具调用明细
-    func fetchTranscript(client: MagpieAPIClient, agent: String, id: String, after: Int = 0) async -> TranscriptDTO? {
-        do {
-            var query = [
-                URLQueryItem(name: "agent", value: agent),
-                URLQueryItem(name: "id", value: id)
-            ]
-            if after > 0 {
-                query.append(URLQueryItem(name: "after", value: "\(after)"))
+    func load(_ request: @escaping @MainActor () async throws -> [SessionDTO]) async {
+        guard !Task.isCancelled else { return }
+        if let loadTask { return await loadTask.value }
+        let task = Task {
+            defer { if !Task.isCancelled { loadTask = nil } }
+            do {
+                try Task.checkCancellation()
+                let sessions = try await request()
+                try Task.checkCancellation()
+                let next = await SessionIndex.build(sessions)
+                try Task.checkCancellation()
+                index = next
+                if !selectedAgent.isEmpty && next.group(selectedAgent).rows.isEmpty {
+                    selectedAgent = ""
+                } else {
+                    resetLocal()
+                }
+                loaded = true
+                errorMessage = nil
+            } catch {
+                if !Task.isCancelled && !APIError.isCancellation(error) {
+                    errorMessage = APIError.message(for: error)
+                }
             }
-            return try await client.send(.get("/api/sessions/transcript", query: query), as: TranscriptDTO.self)
-        } catch {
-            return nil
+        }
+        loadTask = task
+        await task.value
+    }
+
+    func cancelLoad() {
+        loadTask?.cancel()
+        loadTask = nil
+    }
+
+    private func resetLocal() {
+        localRevision += 1
+        filtering = !query.isEmpty
+        result = filtering ? .init() : index.group(selectedAgent)
+    }
+
+    func filterLocally() async {
+        guard filtering else { return }
+        let revision = localRevision
+        guard let filtered = try? await index.matches(query, agent: selectedAgent),
+              !Task.isCancelled, revision == localRevision else { return }
+        result = filtered
+        filtering = false
+    }
+
+    func retrySearchAfterReconnect() {
+        if !query.isEmpty { resetSearch() }
+    }
+
+    private func resetSearch() {
+        limit = Self.batchSize
+        resetLocal()
+        searchRevision += 1
+        saidHits = []
+        saidIndexed = nil
+        saidTotal = nil
+        saidCut = false
+        saidError = nil
+        isSearchingSaid = !query.isEmpty
+    }
+
+    func searchSaid(client: MagpieAPIClient) async {
+        await searchSaid { query, agent in
+            var items = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: "50")]
+            if !agent.isEmpty { items.append(URLQueryItem(name: "agent", value: agent)) }
+            return try await client.send(.get("/api/sessions/said", query: items), as: SessionSaidResponseDTO.self, timeout: 30)
         }
     }
 
-    /// 分页加载被截断会话的后续对话片段（`after=`）。
-    func loadMoreTranscript(client: MagpieAPIClient, session: SessionDTO, current: TranscriptDTO) async -> TranscriptDTO? {
-        guard !isLoadingMoreTranscript else { return nil }
-        isLoadingMoreTranscript = true
-        defer { isLoadingMoreTranscript = false }
-        let nextOffset = (current.from ?? 0) + current.parts.count
-        guard let more = await fetchTranscript(client: client, agent: session.agent, id: session.id, after: nextOffset) else {
-            return nil
+    func searchSaid(_ request: (String, String) async throws -> SessionSaidResponseDTO) async {
+        guard isSearchingSaid, !Task.isCancelled else { return }
+        let revision = searchRevision
+        do {
+            let response = try await request(query, selectedAgent)
+            guard !Task.isCancelled, revision == searchRevision else { return }
+            saidHits = response.hits
+            saidIndexed = response.indexed
+            saidTotal = response.total
+            saidCut = response.cut == true
+        } catch {
+            guard !Task.isCancelled, revision == searchRevision else { return }
+            saidError = APIError.message(for: error)
         }
-        var merged = current
-        merged.parts.append(contentsOf: more.parts)
-        merged.cut = more.cut
-        if let turns = more.turns { merged.turns = turns }
-        if let captured = more.captured { merged.captured = captured }
-        return merged
+        isSearchingSaid = false
     }
 
     /// 官方「导出到服务器 Downloads」：`POST /api/sessions/export`。

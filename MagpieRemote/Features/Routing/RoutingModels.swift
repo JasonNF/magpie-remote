@@ -266,13 +266,11 @@ struct GatewayRouteDTO: Decodable, Sendable, Identifiable, Hashable {
 
     var focusedAttempt: GatewayTryDTO? {
         if isPending { return tries?.last(where: { $0.done == false }) }
-        return tries?.first(where: \.isSuccessful) ?? tries?.last
+        return tries?.last(where: \.isSuccessful) ?? tries?.last
     }
 
     var focusedAccountIndex: Int? {
-        guard let attempt = focusedAttempt, let id = attempt.id, !id.isEmpty, let order else { return nil }
-        return order.firstIndex { $0.id == id && $0.model == attempt.model }
-            ?? order.firstIndex { $0.id == id }
+        focusedAttempt.flatMap { seatIndex(for: $0) }
     }
 
     var date: Date? { parsedDate }
@@ -347,7 +345,7 @@ struct GatewayTryDTO: Codable, Sendable, Hashable {
     /// 这次尝试已结束且拿到了成功响应。
     var isSuccessful: Bool {
         guard done == true, let status else { return false }
-        return status < 400 && (fail ?? "").isEmpty
+        return (200..<300).contains(status) && (fail ?? "").isEmpty && (error ?? "").isEmpty
     }
 
     var failLabel: String? { RoutingFormat.failLabel(fail) }
@@ -645,7 +643,8 @@ final class RoutingViewModel {
     /// 启动真正的长轮询（Long-polling）监听
     func startRealtimeTrace(client: MagpieAPIClient) {
         stopPolling()
-        if selectedDay == nil { errorMessage = nil }
+        guard selectedDay == nil, !Task.isCancelled else { return }
+        errorMessage = nil
 
         // 异步启动长轮询任务
         pollingTask = Task { [weak self] in
@@ -663,8 +662,9 @@ final class RoutingViewModel {
     /// 长轮询主循环（对齐原版 JS poll 逻辑）
     private func runLongPollingLoop(client: MagpieAPIClient) async {
         var initial = true
+        var retryDelay = 2
 
-        while !Task.isCancelled {
+        while !Task.isCancelled && selectedDay == nil {
             do {
                 // 首次请求 after=0 获取当前内存状态全集；后续带 &wait=1 挂起最多 25 秒
                 let urlPath: String
@@ -686,6 +686,7 @@ final class RoutingViewModel {
 
                 if Task.isCancelled { break }
 
+                retryDelay = 2
                 // 防空转：若服务器不支持挂起、立即返回且没有新事件，循环会背靠背地请求，
                 // 持续占用 CPU 与网络。这种情况下稍等一秒再问。
                 if !wasInitial,
@@ -755,7 +756,8 @@ final class RoutingViewModel {
                 if Task.isCancelled { break }
                 liveStatus = .disconnected
                 initial = true
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .seconds(retryDelay))
+                retryDelay = min(retryDelay * 2, 30)
             }
         }
     }
@@ -840,15 +842,15 @@ final class RoutingViewModel {
             // 切回 Live 实时流
             selectedDay = nil
             routes = livePool.values.sorted { $0.id > $1.id }
-            if pollingTask == nil {
-                startRealtimeTrace(client: client)
-            }
+            // 由页面的 .task 根据可见性、日期和前台状态恢复实时流。
+            lastUpdated = nil
             totals = liveTotals
             isLoading = false
             self.errorMessage = nil
             return
         }
 
+        stopPolling()
         // 切换到特定历史日期
         if selectedDay != day {
             routes = []
@@ -885,6 +887,7 @@ final class RoutingViewModel {
                 .get("/api/gateway/history"),
                 as: GatewayHistoryDTO.self
             )
+            guard !Task.isCancelled else { return }
             if let days = history.days {
                 self.availableDays = days
             }
@@ -896,7 +899,7 @@ final class RoutingViewModel {
         // 实时刷新重启同一条轮询，避免迟到的快照覆盖已经收到的增量。
         if let day = selectedDay {
             await selectDay(day, client: client)
-        } else {
+        } else if pollingTask != nil {
             startRealtimeTrace(client: client)
         }
     }
